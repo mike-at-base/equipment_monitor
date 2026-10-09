@@ -99,6 +99,8 @@ export type EMConfig = {
   wire_version: number;
   sequences: SeqConfig[];
   observed: { seq_index: number; steps: string[] }[];
+  /** Robot: dispatcher program bounding a task cycle. Empty = detection off. */
+  dispatcher_prog?: string;
 };
 
 export type LineSummary = {
@@ -146,7 +148,58 @@ export type StepRow = {
   duration_ms: number;
   was_faulted: boolean;
   branch_taken: string; // v5: nextStep of the branch the sequencer took
+  // v6 (PLC step journal). Defaults on a pre-v6 PLC describe it exactly:
+  // single lane, unknown branch, observed rather than same-scan.
+  lane: number;
+  branch_index: number; // WHICH branch fired; -1 = none (forced/jump/retry)
+  scan_count: number; // steps sharing this all completed in ONE PLC scan
+  same_scan: boolean; // entered AND left within one scan
+  // advanced ONLY because a permissive condition was bypassed -- the reason
+  // strings omit bypassed conditions, so this is the only signal that a step
+  // moved on a bypass rather than on its own merits
+  bypassed: boolean;
+  kind: number; // StepKind
 };
+
+// Journal record kinds (wire.Kind*). A step's kind says how it handed off, not
+// what it did.
+export const StepKind = {
+  Transition: 1, // a branch permissive satisfied
+  Fork: 2, // simultaneous branch opened
+  Join: 3, // simultaneous branches merged
+  Forced: 4, // jump / stop / reset / retry, no branch involved
+} as const;
+
+export function stepKindLabel(kind: number): string {
+  switch (kind) {
+    case StepKind.Fork: return "fork";
+    case StepKind.Join: return "join";
+    case StepKind.Forced: return "forced";
+    default: return "";
+  }
+}
+
+// Sentinel step names the PLC library uses for "this lane holds no work" and
+// for sequence boundaries. They are real values on the wire, but showing them
+// raw reads as a step called "STEP_FINAL_SIMULTANEOUS" — which is what a lane
+// looks like when it is finished, not somewhere the machine went.
+const STEP_SENTINELS: Record<string, string> = {
+  "Data Cleared": "(empty)",
+  STEP_FINAL_SIMULTANEOUS: "(lane done)",
+  STEP_FINAL: "(sequence end)",
+  STEP_INITIAL: "(sequence start)",
+  STEP_STOP: "(stopped)",
+};
+
+export function isStepSentinel(step: string): boolean {
+  return step in STEP_SENTINELS;
+}
+
+/** Display form of a step name, with library sentinels made readable. */
+export function stepLabel(step: string): string {
+  if (!step) return "—";
+  return STEP_SENTINELS[step] ?? step;
+}
 
 export type StepsPage = {
   steps: StepRow[];
@@ -202,6 +255,50 @@ export type CycleRow = {
   exchange_ms?: number;
   total_ms: number;
   interrupted: boolean;
+  /** Robot: the program that ran this cycle. Ground truth for identity. */
+  task_prog?: string;
+  /** Robot: the PLC's task number on the group input. A label, not identity. */
+  task_no?: number;
+  /** Robot: of total_ms, how much was spent in motion. */
+  moving_ms?: number;
+};
+
+/** One robot task program's behaviour over the window. */
+export type TaskStats = {
+  task_prog: string;
+  task_nos: number[];
+  count: number;
+  interrupted: number;
+  avg_ms?: number;
+  p50_ms?: number;
+  p90_ms?: number;
+  min_ms?: number;
+  max_ms?: number;
+  total_ms: number;
+  moving_ms: number;
+  last_ts: string;
+};
+
+export type TasksResp = {
+  from: string;
+  to: string;
+  /** Program whose exit/return bounds a cycle. Empty = not a robot / not set. */
+  dispatcher: string;
+  tasks: TaskStats[];
+  window_ms: number;
+  /** Time inside a task. window_ms - busy_ms is NOT all waste. */
+  busy_ms: number;
+  moving_ms: number;
+  /** False when this EM does not report motion at all (e.g. a PLC EM). */
+  has_motion: boolean;
+  /** Median wait in the dispatcher between tasks. */
+  gap_p50_ms?: number;
+};
+
+export type TaskDriftResp = {
+  bucket: string;
+  series: { task_prog: string;
+            points: { bucket_ts: string; count: number; p50_ms?: number }[] }[];
 };
 
 export type EpisodeRow = {
@@ -253,6 +350,7 @@ export type RawEM = {
   modes: BitFlag[];
   alarm_msg: string;
   interlock_fails: string;
+  supervision_fails?: string;
   fault_conds: string;
   waiting_on: string;
   wire_version: number;
@@ -477,6 +575,11 @@ export function winQuery(win: string): string {
   return `window=${encodeURIComponent(win)}`;
 }
 
+/** Optional ?task= scope for the cycle endpoints (blank = all tasks). */
+function taskQuery(task: string): string {
+  return task ? `&task=${encodeURIComponent(task)}` : "";
+}
+
 async function get<T>(path: string): Promise<T> {
   const r = await fetch(path);
   if (!r.ok) throw new Error(`${r.status} ${await r.text()}`);
@@ -507,9 +610,12 @@ export const api = {
     get<Interval[]>(`/api/v2/ems/${l}/${s}/${e}/intervals?${winQuery(win)}`),
   steps: (l: string, s: string, e: string, win: string, limit = 800, offset = 0) =>
     get<StepsPage>(`/api/v2/ems/${l}/${s}/${e}/steps?${winQuery(win)}&limit=${limit}&offset=${offset}`),
+  /** Steps belonging to ONE cycle. by=end because a cycle's bounds are record
+   *  ends; selecting by start drops the first step and pulls in the next
+   *  cycle's dispatcher wait. */
   stepsRange: (l: string, s: string, e: string, from: string, to: string) =>
     get<StepsPage>(`/api/v2/ems/${l}/${s}/${e}/steps?from=${encodeURIComponent(from)}` +
-      `&to=${encodeURIComponent(to)}&limit=500&offset=0`),
+      `&to=${encodeURIComponent(to)}&limit=500&offset=0&by=end`),
   stepStats: (l: string, s: string, e: string, win: string) =>
     get<{ from: string; to: string; steps: StepStat[] }>(
       `/api/v2/ems/${l}/${s}/${e}/stepstats?${winQuery(win)}`),
@@ -518,15 +624,20 @@ export const api = {
     get<StepDetail>(`/api/v2/ems/${l}/${s}/${e}/stepdetail?${winQuery(win)}` +
       `&step=${encodeURIComponent(step)}&seq=${seq}&bucket=${bucket}`),
   cycleDetail: (l: string, s: string, e: string, win: string,
-                metric = "total", bucket = "auto") =>
+                metric = "total", bucket = "auto", task = "") =>
     get<CycleDetail>(`/api/v2/ems/${l}/${s}/${e}/cycledetail?${winQuery(win)}` +
-      `&metric=${metric}&bucket=${bucket}`),
-  cycles: (l: string, s: string, e: string, win: string) =>
+      `&metric=${metric}&bucket=${bucket}${taskQuery(task)}`),
+  cycles: (l: string, s: string, e: string, win: string, task = "") =>
     get<{ stats: CycleStats; cycles: CycleRow[] }>(
-      `/api/v2/ems/${l}/${s}/${e}/cycles?${winQuery(win)}`),
-  throughput: (l: string, s: string, e: string, win: string, bucket: string) =>
+      `/api/v2/ems/${l}/${s}/${e}/cycles?${winQuery(win)}${taskQuery(task)}`),
+  throughput: (l: string, s: string, e: string, win: string, bucket: string, task = "") =>
     get<{ bucket: string; buckets: ThroughputBucket[] }>(
-      `/api/v2/ems/${l}/${s}/${e}/throughput?${winQuery(win)}&bucket=${bucket}`),
+      `/api/v2/ems/${l}/${s}/${e}/throughput?${winQuery(win)}&bucket=${bucket}${taskQuery(task)}`),
+  tasks: (l: string, s: string, e: string, win: string) =>
+    get<TasksResp>(`/api/v2/ems/${l}/${s}/${e}/tasks?${winQuery(win)}`),
+  taskDrift: (l: string, s: string, e: string, win: string, bucket = "auto") =>
+    get<TaskDriftResp>(
+      `/api/v2/ems/${l}/${s}/${e}/taskdrift?${winQuery(win)}&bucket=${bucket}`),
   downs: (l: string, s: string, e: string, win: string) =>
     get<{ from: string; to: string; episodes: EpisodeRow[]; raw_downs: DownRow[];
           top_reasons: ReasonAgg[]; flow_reasons: FlowReasonAgg[];
@@ -540,7 +651,8 @@ export const api = {
   emConfig: (l: string, s: string, e: string) =>
     get<EMConfig>(`/api/v2/ems/${l}/${s}/${e}/config`),
   saveEMConfig: (l: string, s: string, e: string,
-    body: { display_name: string; confirmed: boolean; sequences: SeqConfig[] }) =>
+    body: { display_name: string; confirmed: boolean; sequences: SeqConfig[];
+            dispatcher_prog?: string }) =>
     put<{ ok: boolean }>(`/api/v2/ems/${l}/${s}/${e}/config`, body),
   deleteEM: (l: string, s: string, e: string) => del(`/api/v2/ems/${l}/${s}/${e}`),
   getSchedule: (line: string) =>

@@ -35,7 +35,14 @@ func env(key, def string) string {
 }
 
 func main() {
-	log := slog.New(slog.NewTextHandler(os.Stdout, nil))
+	// EMHUB_LOG=debug surfaces the Debug-level messages, which is where a
+	// rejected datagram is reported. Without it a decode failure is invisible
+	// and only shows up indirectly as a sequence gap on the next good datagram.
+	lvl := slog.LevelInfo
+	if os.Getenv("EMHUB_LOG") == "debug" {
+		lvl = slog.LevelDebug
+	}
+	log := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: lvl}))
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
@@ -89,6 +96,7 @@ func main() {
 				}
 				trackers[key] = tracker.New(tracker.Config{
 					EMID: e.ID, Line: l.Name, Station: st.Name, EMLabel: e.EMLabel, Sequences: seqs,
+					Dispatcher: e.Dispatcher,
 				}, pg)
 				total++
 			}
@@ -128,6 +136,11 @@ func main() {
 			m[s.Index] = toSeqConfig(s)
 		}
 		svc.SetSequences(emID, m)
+		if prog, err := pg.DispatcherFor(ctx, emID); err == nil {
+			svc.SetDispatcher(emID, prog)
+		} else {
+			log.Warn("reload dispatcher", "em", emID, "err", err)
+		}
 		if r, err := pg.LoadHierarchy(ctx); err == nil {
 			apiSrv.SetLines(buildAPILines(r))
 		}

@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
-import { NavLink, Route, Routes, useNavigate, useParams } from "react-router-dom";
-import { api, CycleRow, fmtClock, fmtHuman, fmtMs, fmtSec, fmtSince, SeqConfig, stateColor, StepStat, STATE_LABEL, STATE_ORDER, Utilization, winLabel } from "../api";
-import { Bars, BoxPlot, ErrorBox, Gantt, Histogram, Loading, PercentileBand, StackedBars, StateChip, Trend, useAsync, useNow, usePolledAsync, useWindow, VBars } from "../components/ui";
+import { NavLink, Route, Routes, useNavigate, useParams, useSearchParams } from "react-router-dom";
+import { api, CycleRow, fmtClock, fmtHuman, fmtMs, fmtSec, fmtSince, SeqConfig, stateColor, isStepSentinel, stepKindLabel, stepLabel, StepStat, STATE_LABEL, STATE_ORDER, TaskStats, TasksResp, Utilization, winLabel } from "../api";
+import { Bars, BoxPlot, ErrorBox, Gantt, Histogram, Loading, MultiLine, PercentileBand, StackedBars, StateChip, Trend, useAsync, useNow, usePolledAsync, useWindow, VBars } from "../components/ui";
 
 // EM drill-down: Steps / Cycles / Availability / Alarms
 export default function EMPage() {
@@ -104,24 +104,49 @@ function Steps({ l, s, e }: P) {
         <div className="tablewrap">
           <table className="data">
             <thead><tr>
-              <th>Time</th><th>Seq</th><th>Step</th><th>Description</th>
+              <th>Time</th><th>Seq</th><th>Lane</th><th>Step</th><th>Description</th>
               <th style={{ textAlign: "right" }}>Duration</th>
-              <th>Branch →</th><th>Faulted</th>
+              <th>Branch →</th><th>Flags</th>
             </tr></thead>
             <tbody>
               {steps.map((st, i) => (
-                <tr key={`${st.start_ts}-${st.step}-${i}`}>
+                <tr key={`${st.start_ts}-${st.step}-${st.lane ?? 0}-${i}`}>
                   <td className="num">{fmtClock(st.start_ts)}</td>
                   <td className="num">{st.seq_index}</td>
-                  <td className="num">{st.step}</td>
+                  <td className="num" title={(st.lane ?? 0) === 0
+                    ? "main lane — forks, joins, and defines cycle edges"
+                    : `parallel lane ${st.lane}`}>{st.lane ?? 0}</td>
+                  <td className="num">{stepLabel(st.step)}</td>
                   <td>{st.description}</td>
-                  <td className="num">{fmtMs(st.duration_ms)}</td>
-                  <td className="num" title={st.branch_taken
-                    ? `sequencer took the branch to step ${st.branch_taken}`
-                    : "no branch resolved (pre-v5 PLC, or forced jump / fault / reset)"}>
-                    {st.branch_taken || "—"}
+                  {/* A same-scan step has no measurable duration — printing
+                      "0 ms" would read as a measurement rather than as "too
+                      fast to have one". */}
+                  <td className="num" title={st.same_scan
+                    ? "entered and left within one PLC scan"
+                    : undefined}>
+                    {st.same_scan ? "—" : fmtMs(st.duration_ms)}
                   </td>
-                  <td>{st.was_faulted ? <span className="chip" style={{ background: "var(--st-down)" }}>fault</span> : ""}</td>
+                  <td className="num" title={(st.branch_index ?? -1) >= 0
+                    ? `branch ${st.branch_index} satisfied → step ${st.branch_taken}`
+                    : "no branch involved (forced jump / stop / reset / retry, or pre-v6 PLC)"}>
+                    {(st.branch_index ?? -1) >= 0 && `b${st.branch_index} `}
+                    {stepLabel(st.branch_taken)}
+                  </td>
+                  <td style={{ whiteSpace: "nowrap" }}>
+                    {st.was_faulted && <span className="chip" style={{ background: "var(--st-down)" }}>fault</span>}
+                    {st.same_scan && <span className="chip" style={{ background: "var(--st-wait)" }}>same scan</span>}
+                    {st.bypassed && (
+                      <span className="chip" style={{ background: "var(--st-starved)" }}
+                            title="this step advanced only because a permissive condition was bypassed">
+                        bypassed
+                      </span>
+                    )}
+                    {stepKindLabel(st.kind) && (
+                      <span className="chip" style={{ background: "var(--terminal)" }}>
+                        {stepKindLabel(st.kind)}
+                      </span>
+                    )}
+                  </td>
                 </tr>
               ))}
             </tbody>
@@ -276,25 +301,32 @@ const CYCLE_METRICS = [
 // Same three views the Step history tab gives, for whole cycles: how total
 // splits against work/exchange, the distribution SHAPE, and whether it is
 // drifting.
-function CycleShapeAndDrift({ l, s, e }: P) {
+function CycleShapeAndDrift({ l, s, e, task }: P & { task?: string }) {
   const { win } = useWindow();
   const [metric, setMetric] = useState("total");
   const [bucketSel, setBucketSel] = useState("auto");
-  const q = usePolledAsync(() => api.cycleDetail(l, s, e, win, metric, bucketSel),
-    [l, s, e, win, metric, bucketSel]);
+  const q = usePolledAsync(() => api.cycleDetail(l, s, e, win, metric, bucketSel, task),
+    [l, s, e, win, metric, bucketSel, task]);
   if (q.err) return <ErrorBox err={q.err} />;
   if (!q.data) return <Loading />;
   const { spread, histogram: h, drift, bucket: resolved } = q.data;
   const total = h.bins.reduce((a, b) => a + b, 0) + h.overflow;
   const metricLabel = CYCLE_METRICS.find((m) => m.key === metric)?.label ?? metric;
+  // Only offer metrics the data actually has. work/exchange need a configured
+  // cycle-complete step; a robot task has neither, and a picker whose other two
+  // buttons always draw an empty chart reads as a broken page.
+  const haveMetrics = CYCLE_METRICS.filter(
+    (m) => m.key === "total" || spread.some((r) => r.name === m.key));
 
   const MetricPicker = () => (
-    <div className="winpick" role="group" aria-label="cycle metric">
-      {CYCLE_METRICS.map((m) => (
-        <button key={m.key} className={m.key === metric ? "active" : ""}
-                onClick={() => setMetric(m.key)}>{m.label}</button>
-      ))}
-    </div>
+    haveMetrics.length > 1 ? (
+      <div className="winpick" role="group" aria-label="cycle metric">
+        {haveMetrics.map((m) => (
+          <button key={m.key} className={m.key === metric ? "active" : ""}
+                  onClick={() => setMetric(m.key)}>{m.label}</button>
+        ))}
+      </div>
+    ) : null
   );
 
   return (
@@ -304,7 +336,9 @@ function CycleShapeAndDrift({ l, s, e }: P) {
           <div style={{ display: "flex", justifyContent: "space-between", alignItems: "baseline", flexWrap: "wrap", gap: 8 }}>
             <h2 style={{ margin: 0 }}>Cycle spread ({winLabel(win)})</h2>
             <span className="muted" style={{ fontSize: 13 }}>
-              total vs its work and exchange phases
+              {haveMetrics.length > 1
+                ? "total vs its work and exchange phases"
+                : `spread of ${spread[0]?.count ?? 0} cycles`}
             </span>
           </div>
           <BoxPlot
@@ -353,7 +387,19 @@ function CycleShapeAndDrift({ l, s, e }: P) {
 
 function Cycles({ l, s, e }: P) {
   const { win } = useWindow();
-  const q = usePolledAsync(() => api.cycles(l, s, e, win), [l, s, e, win]);
+  // A robot's cycles are per-task, so the task breakdown is fetched first: it
+  // decides whether this page shows one blended distribution (a PLC EM) or a
+  // per-task view (a robot).
+  const tq = usePolledAsync(() => api.tasks(l, s, e, win), [l, s, e, win]);
+  const [sp, setSp] = useSearchParams();
+  const task = sp.get("task") ?? "";
+  const setTask = (t: string) => {
+    const next = new URLSearchParams(sp);
+    if (t) next.set("task", t);
+    else next.delete("task");
+    setSp(next, { replace: true });
+  };
+  const q = usePolledAsync(() => api.cycles(l, s, e, win, task), [l, s, e, win, task]);
   const [selTs, setSelTs] = useState<string>();
   const [pct, setPct] = useState<string>();
   const waterfallRef = useRef<HTMLDivElement>(null);
@@ -362,6 +408,11 @@ function Cycles({ l, s, e }: P) {
   const { stats, cycles } = q.data;
   const points = [...cycles].reverse().map((c) => ({ t: Date.parse(c.start_ts), v: c.total_ms }));
   const selected = cycles.find((c) => c.start_ts === selTs) ?? cycles[0];
+  // Robot iff the hub has task-bounded cycles for it. Driven by the data rather
+  // than a machine-type field, so a PLC EM renders exactly as it always has.
+  const tasks = tq.data?.tasks ?? [];
+  const isRobot = tasks.length > 0 || !!tq.data?.dispatcher;
+  const hasMotion = tq.data?.has_motion ?? false;
 
   // Percentiles come from percentile_cont, which INTERPOLATES — the p50
   // value often belongs to no actual cycle. And the stats span the whole
@@ -386,22 +437,51 @@ function Cycles({ l, s, e }: P) {
 
   return (
     <>
-      <div className="tiles" style={{ marginTop: 16 }}>
-        <T label="Cycles" v={`${stats.count}`} />
-        <T label="Per hour" v={stats.per_hour != null ? `${stats.per_hour}` : "–"} />
-        <T label="p10" v={fmtSec(stats.p10_ms)} {...pctTile("p10", stats.p10_ms)} />
-        <T label="p50" v={fmtSec(stats.p50_ms)} {...pctTile("p50", stats.p50_ms)} />
-        <T label="p90" v={fmtSec(stats.p90_ms)} {...pctTile("p90", stats.p90_ms)} />
-        <T label="Work avg" v={fmtSec(stats.work_avg_ms)} />
-        <T label="Exchange avg" v={fmtSec(stats.exchange_avg_ms)} />
-        <T label="Interrupted" v={`${stats.interrupted}`} />
-      </div>
+      {isRobot ? (
+        <div className="tiles" style={{ marginTop: 16 }}>
+          <T label={task ? "Cycles · this task" : "Cycles · all tasks"} v={`${stats.count}`} />
+          <T label="Per hour" v={stats.per_hour != null ? `${stats.per_hour}` : "–"} />
+          <T label="p50" v={fmtSec(stats.p50_ms)} {...pctTile("p50", stats.p50_ms)} />
+          <T label="p90" v={fmtSec(stats.p90_ms)} {...pctTile("p90", stats.p90_ms)} />
+          <T label="Tasks seen" v={`${tasks.length}`} />
+          {hasMotion && (
+            <T label="In motion" v={pctOf(tq.data?.moving_ms, tq.data?.busy_ms)}
+               title="Share of time inside a task that the robot was actually moving" />
+          )}
+          <T label="Wait for PLC" v={fmtSec(tq.data?.gap_p50_ms ?? undefined)}
+             title="Median time in the dispatcher between tasks — waiting to be given work" />
+          <T label="Interrupted" v={`${stats.interrupted}`} />
+        </div>
+      ) : (
+        <div className="tiles" style={{ marginTop: 16 }}>
+          <T label="Cycles" v={`${stats.count}`} />
+          <T label="Per hour" v={stats.per_hour != null ? `${stats.per_hour}` : "–"} />
+          <T label="p10" v={fmtSec(stats.p10_ms)} {...pctTile("p10", stats.p10_ms)} />
+          <T label="p50" v={fmtSec(stats.p50_ms)} {...pctTile("p50", stats.p50_ms)} />
+          <T label="p90" v={fmtSec(stats.p90_ms)} {...pctTile("p90", stats.p90_ms)} />
+          <T label="Work avg" v={fmtSec(stats.work_avg_ms)} />
+          <T label="Exchange avg" v={fmtSec(stats.exchange_avg_ms)} />
+          <T label="Interrupted" v={`${stats.interrupted}`} />
+        </div>
+      )}
+      {isRobot && (
+        <TaskBreakdown resp={tq.data!} sel={task} onSelect={setTask} />
+      )}
+      {isRobot && tasks.length > 1 && <TaskDrift l={l} s={s} e={e} tasks={tasks} />}
       <div className="card">
-        <h2>Cycle time trend ({winLabel(win)})</h2>
+        <h2>
+          Cycle time trend ({winLabel(win)})
+          {task && <span className="muted" style={{ fontWeight: 400 }}> · {task}</span>}
+        </h2>
+        {isRobot && !task && tasks.length > 1 && (
+          <p className="muted" style={{ marginTop: 0, fontSize: 13 }}>
+            Every task on one line. Pick a task above to read one of them on its own.
+          </p>
+        )}
         <Trend points={points} unit="s" />
       </div>
-      <Throughput l={l} s={s} e={e} />
-      <CycleShapeAndDrift l={l} s={s} e={e} />
+      <Throughput l={l} s={s} e={e} task={task} />
+      <CycleShapeAndDrift l={l} s={s} e={e} task={task} />
       {selected && (
         <div className="card" ref={waterfallRef}>
           <div style={{ display: "flex", justifyContent: "space-between", alignItems: "baseline", flexWrap: "wrap", gap: 8 }}>
@@ -419,22 +499,40 @@ function Cycles({ l, s, e }: P) {
         </div>
       )}
       <div className="card">
-        <h2>Cycles</h2>
+        <h2>Cycles{task && <span className="muted" style={{ fontWeight: 400 }}> · {task}</span>}</h2>
         <div className="tablewrap">
           <table className="data">
             <thead><tr>
-              <th>Start</th><th style={{ textAlign: "right" }}>Total</th>
-              <th style={{ textAlign: "right" }}>Work</th>
-              <th style={{ textAlign: "right" }}>Exchange</th><th>Interrupted</th>
+              <th>Start</th>
+              {isRobot && <th>Task</th>}
+              {isRobot && <th style={{ textAlign: "right" }}>GI</th>}
+              <th style={{ textAlign: "right" }}>Total</th>
+              {isRobot
+                ? hasMotion && <th style={{ textAlign: "right" }}>Moving</th>
+                : <>
+                    <th style={{ textAlign: "right" }}>Work</th>
+                    <th style={{ textAlign: "right" }}>Exchange</th>
+                  </>}
+              <th>Interrupted</th>
             </tr></thead>
             <tbody>
               {cycles.map((c, i) => (
                 <tr key={i} onClick={() => { setSelTs(c.start_ts); setPct(undefined); }}
                     className={c.start_ts === selected?.start_ts ? "sel" : "clickable"}>
                   <td className="num">{fmtClock(c.start_ts)}</td>
+                  {isRobot && <td className="mono">{c.task_prog || "–"}</td>}
+                  {isRobot && <td className="num">{c.task_no != null && c.task_no >= 0 ? c.task_no : "–"}</td>}
                   <td className="num">{fmtSec(c.total_ms)}</td>
-                  <td className="num">{fmtSec(c.work_ms)}</td>
-                  <td className="num">{fmtSec(c.exchange_ms)}</td>
+                  {isRobot
+                    ? hasMotion && (
+                        <td className="num" title={`${pctOf(c.moving_ms, c.total_ms)} of the cycle`}>
+                          {fmtSec(c.moving_ms)}
+                        </td>
+                      )
+                    : <>
+                        <td className="num">{fmtSec(c.work_ms)}</td>
+                        <td className="num">{fmtSec(c.exchange_ms)}</td>
+                      </>}
                   <td>{c.interrupted ? <span className="chip" style={{ background: "var(--st-blocked)" }}>yes</span> : ""}</td>
                 </tr>
               ))}
@@ -446,14 +544,200 @@ function Cycles({ l, s, e }: P) {
   );
 }
 
+// ── robot task breakdown ─────────────────────────────────────────────────
+
+// One colour per task program, stable across the breakdown, the motion bars and
+// the drift chart, so a task can be followed between them by colour alone.
+const TASK_COLORS = ["#048ee5", "#77a45a", "#9b59b6", "#ed6c30", "#1e4d2b",
+                     "#c51808", "#f7c33c", "#54524f"];
+const taskColor = (i: number) => TASK_COLORS[i % TASK_COLORS.length];
+
+// pctOf renders a share as a percentage, and renders nothing rather than "0%"
+// when the denominator is missing. A confident 0% is worse than a dash.
+function pctOf(part?: number, whole?: number): string {
+  if (part == null || !whole) return "–";
+  return `${Math.round((part / whole) * 100)}%`;
+}
+
+// The per-task table is the centre of the robot cycle-time view.
+//
+// A robot does not have "a" cycle time: it has one per task the PLC dispatches.
+// Averaging across tasks answers no question anyone asks -- "is TASK5 slower
+// than it was?" needs TASK5 alone -- so this table is both the summary and the
+// filter for everything below it.
+function TaskBreakdown({ resp, sel, onSelect }: {
+  resp: TasksResp;
+  sel: string;
+  onSelect: (t: string) => void;
+}) {
+  const { tasks, has_motion: hasMotion } = resp;
+  if (tasks.length === 0) {
+    return (
+      <div className="card">
+        <h2>Tasks</h2>
+        <p className="muted" style={{ margin: 0 }}>
+          {resp.dispatcher
+            ? <>No completed tasks in this window. A cycle is recorded when execution
+                leaves <code>{resp.dispatcher}</code> and returns to it.</>
+            : <>No dispatcher program configured, so task cycles are not being
+                measured. Set it on the Config tab — typically <code>PNS0001</code>,
+                the program that loops waiting for a task number from the PLC.</>}
+        </p>
+      </div>
+    );
+  }
+  const busy = resp.busy_ms || 1;
+  return (
+    <div className="card">
+      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "baseline", flexWrap: "wrap", gap: 8 }}>
+        <h2 style={{ margin: 0 }}>Tasks</h2>
+        <span className="muted" style={{ fontSize: 13 }}>
+          dispatched by <code>{resp.dispatcher || "–"}</code> · click a task to scope the page
+        </span>
+      </div>
+      <div className="tablewrap">
+        <table className="data">
+          <thead><tr>
+            <th>Task program</th>
+            <th style={{ textAlign: "right" }}>GI</th>
+            <th style={{ textAlign: "right" }}>Cycles</th>
+            <th style={{ textAlign: "right" }}>p50</th>
+            <th style={{ textAlign: "right" }}>p90</th>
+            <th style={{ textAlign: "right" }}>Min</th>
+            <th style={{ textAlign: "right" }}>Max</th>
+            {hasMotion && <th style={{ textAlign: "right" }}>Moving</th>}
+            <th style={{ textAlign: "right" }}>Share of task time</th>
+            <th style={{ textAlign: "right" }}>Interrupted</th>
+          </tr></thead>
+          <tbody>
+            {tasks.map((t, i) => (
+              <tr key={t.task_prog}
+                  className={t.task_prog === sel ? "sel" : "clickable"}
+                  onClick={() => onSelect(t.task_prog === sel ? "" : t.task_prog)}>
+                <td className="mono">
+                  <span className="tk-swatch" style={{ background: taskColor(i) }} />
+                  {t.task_prog}
+                </td>
+                <td className="num">{t.task_nos.length ? t.task_nos.join(", ") : "–"}</td>
+                <td className="num">{t.count}</td>
+                <td className="num">{fmtSec(t.p50_ms)}</td>
+                <td className="num">{fmtSec(t.p90_ms)}</td>
+                <td className="num">{fmtSec(t.min_ms)}</td>
+                <td className="num">{fmtSec(t.max_ms)}</td>
+                {hasMotion && (
+                  <td className="num" title={`${fmtSec(t.moving_ms)} of ${fmtSec(t.total_ms)}`}>
+                    {pctOf(t.moving_ms, t.total_ms)}
+                  </td>
+                )}
+                <td className="num">{pctOf(t.total_ms, busy)}</td>
+                <td className="num">{t.interrupted || ""}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+      {sel && (
+        <p className="muted" style={{ margin: "10px 0 0", fontSize: 13 }}>
+          Scoped to <b>{sel}</b>.{" "}
+          <button type="button" className="linkbtn" onClick={() => onSelect("")}>
+            Show all tasks
+          </button>
+        </p>
+      )}
+      {hasMotion && <TaskMotion tasks={tasks} />}
+    </div>
+  );
+}
+
+// Motion vs waiting, per task.
+//
+// This is the whole point of shipping a moving flag instead of parsing programs:
+// the split is exact milliseconds from closed intervals, and it keeps working
+// when a program is re-taught. "Waiting" is everything that is not motion --
+// dwell on an input, a handshake with the PLC, a grip time -- which is why it is
+// labelled by what it is not.
+function TaskMotion({ tasks }: { tasks: TaskStats[] }) {
+  return (
+    <div style={{ marginTop: 14 }}>
+      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "baseline", flexWrap: "wrap", gap: 8 }}>
+        <h3 className="cfg-sub" style={{ margin: 0 }}>Motion vs waiting</h3>
+        <span className="muted" style={{ fontSize: 13 }}>
+          share of each task spent actually moving
+        </span>
+      </div>
+      <StackedBars
+        labels={tasks.map((t) => t.task_prog)}
+        series={[
+          { name: "moving", color: "var(--st-productive)",
+            values: tasks.map((t) => t.moving_ms / 60000) },
+          { name: "waiting", color: "var(--st-wait)",
+            values: tasks.map((t) => Math.max(t.total_ms - t.moving_ms, 0) / 60000) },
+        ]}
+        percent />
+    </div>
+  );
+}
+
+// Per-task medians over time. Blending tasks makes drift unreadable: a shift
+// that ran more of the slow task looks identical to every task slowing down.
+function TaskDrift({ l, s, e, tasks }: P & { tasks: TaskStats[] }) {
+  const { win } = useWindow();
+  const [bucketSel, setBucketSel] = useState("auto");
+  const q = usePolledAsync(() => api.taskDrift(l, s, e, win, bucketSel),
+    [l, s, e, win, bucketSel]);
+  if (q.err) return <ErrorBox err={q.err} />;
+  if (!q.data) return <Loading />;
+
+  // One shared x-axis of buckets, so the series line up and a gap in one task
+  // stays a gap instead of shifting its points left.
+  const stamps = [...new Set(q.data.series.flatMap((s2) => s2.points.map((p) => p.bucket_ts)))].sort();
+  // Colour by position in the breakdown, not in this response, so a task keeps
+  // its colour even in a bucket range where it never ran.
+  const colorOf = (prog: string) => {
+    const i = tasks.findIndex((t) => t.task_prog === prog);
+    return taskColor(i < 0 ? tasks.length : i);
+  };
+  const series = q.data.series.map((s2) => {
+    const by = new Map(s2.points.map((p) => [p.bucket_ts, p.p50_ms]));
+    return {
+      name: s2.task_prog, color: colorOf(s2.task_prog),
+      values: stamps.map((ts) => by.get(ts) ?? undefined),
+    };
+  });
+
+  return (
+    <div className="card">
+      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "baseline", flexWrap: "wrap", gap: 8 }}>
+        <h2 style={{ margin: 0 }}>Task drift · median cycle</h2>
+        <div className="winpick" role="group" aria-label="bucket size">
+          {DRIFT_BUCKETS.map((b) => (
+            <button key={b} className={b === bucketSel ? "active" : ""}
+                    onClick={() => setBucketSel(b)}>
+              {b === "auto" ? `auto · ${q.data!.bucket}` : b}
+            </button>
+          ))}
+        </div>
+      </div>
+      <p className="muted" style={{ marginTop: 0, fontSize: 13 }}>
+        One line per task. A break in a line means the task was not called in
+        that bucket.
+      </p>
+      <MultiLine series={series}
+                 labels={stamps.map((ts) => flowBucketLabel(ts, q.data!.bucket))}
+                 fmt={(v) => fmtSec(v)} />
+    </div>
+  );
+}
+
 const BUCKETS = ["15m", "30m", "1h"];
 
 // Completed-cycle counts over the window, bucketed by a user-chosen width
 // (default 1h). Actual counts, not a rate.
-function Throughput({ l, s, e }: P) {
+function Throughput({ l, s, e, task }: P & { task?: string }) {
   const { win } = useWindow();
   const [bucket, setBucket] = useState("1h");
-  const q = usePolledAsync(() => api.throughput(l, s, e, win, bucket), [l, s, e, win, bucket]);
+  const q = usePolledAsync(() => api.throughput(l, s, e, win, bucket, task),
+    [l, s, e, win, bucket, task]);
   const bars = (q.data?.buckets ?? []).map((b) => ({
     t: Date.parse(b.bucket_ts), v: b.count,
     label: fmtClock(b.bucket_ts).replace(/:\d\d /, " "),
@@ -476,42 +760,163 @@ function Throughput({ l, s, e }: P) {
   );
 }
 
+// progOf takes the program out of a PROG:LINE step name.
+const progOf = (s?: string) => (s ?? "").split(":")[0];
+
+// Whether a step's description adds anything to the row.
+//
+// A PLC's step_desc is a human label ("Clamp part") and always earns its place.
+// A robot has no per-line description available -- getting one would mean
+// parsing the program, which is exactly what this design avoids -- so the field
+// carries the routine executing AFTER the transition instead. That is the same
+// program the branch already names, so it rendered as "PRG2:0012 · PNS0001"
+// sitting right beside "-> PNS0001:0003", and as "PRG2:0003 · PRG2" where it
+// only repeated the step's own program.
+//
+// So: show it unless it merely restates the step or the branch. A routine name
+// that genuinely differs from both -- a program calling into a subroutine --
+// still shows, because then it is the only place that information appears.
+function stepDescOf(st: { description?: string; step: string; branch_taken?: string }): string {
+  const d = (st.description ?? "").trim();
+  if (!d) return "";
+  if (d === progOf(st.step) || d === progOf(st.branch_taken)) return "";
+  return d;
+}
+
 // Per-step waterfall for one cycle: each step is a bar positioned at its
 // offset from cycle start, width = its duration. Reveals which step ate the
 // cycle time; the step that was active during a fault carries that time.
+// Step waterfall for one cycle.
+//
+// Three things the pre-v6 version could not show, because the data did not
+// exist: which BRANCH each step took, steps running on PARALLEL lanes, and
+// steps that were entered and left inside a single PLC scan. That last group is
+// the interesting one — they have no duration to draw, so they get a marker and
+// a badge rather than a bar, and they are the steps most likely to be a
+// surprise to whoever is reading the page.
 function CycleWaterfall({ l, s, e, cyc }: P & { cyc: CycleRow }) {
   const q = useAsync(() => api.stepsRange(l, s, e, cyc.start_ts, cyc.end_ts),
     [l, s, e, cyc.start_ts, cyc.end_ts]);
+  const [laneFilter, setLaneFilter] = useState<number | "all">("all");
   if (q.err) return <ErrorBox err={q.err} />;
   if (!q.data) return <Loading />;
   const t0 = Date.parse(cyc.start_ts);
   const total = Math.max(cyc.total_ms, 1);
-  const steps = q.data.steps
+  const all = q.data.steps
     .filter((st) => st.seq_index === cyc.seq_index)
-    .sort((a, b) => Date.parse(a.start_ts) - Date.parse(b.start_ts));
-  if (!steps.length) return <div className="empty">No step detail retained for this cycle.</div>;
-  const longest = Math.max(...steps.map((st) => st.duration_ms));
+    // scan_count then lane keeps a same-scan cascade in the order the PLC ran
+    // it; those steps share a start_ts, so time alone cannot order them.
+    .sort((a, b) =>
+      Date.parse(a.start_ts) - Date.parse(b.start_ts) ||
+      (a.scan_count ?? 0) - (b.scan_count ?? 0) ||
+      (a.lane ?? 0) - (b.lane ?? 0));
+  if (!all.length) return <div className="empty">No step detail retained for this cycle.</div>;
+
+  const lanes = [...new Set(all.map((st) => st.lane ?? 0))].sort((a, b) => a - b);
+  const steps = laneFilter === "all" ? all : all.filter((st) => (st.lane ?? 0) === laneFilter);
+  const sameScanCount = all.filter((st) => st.same_scan).length;
+  // Longest is measured over the steps that actually have a duration, so a
+  // cascade of zero-length steps cannot make every bar look like the critical
+  // path.
+  const longest = Math.max(...all.filter((st) => !st.same_scan).map((st) => st.duration_ms), 1);
+
   return (
-    <div className="waterfall">
-      {steps.map((st, i) => {
-        const offset = Math.max(0, Date.parse(st.start_ts) - t0);
-        const leftPct = Math.min(100, (100 * offset) / total);
-        const widthPct = Math.min(100 - leftPct, (100 * st.duration_ms) / total);
-        const color = st.was_faulted ? "var(--st-down)"
-          : st.duration_ms === longest ? "var(--st-starved)" : "var(--grounded)";
-        return (
-          <div className="row" key={i} title={st.description}>
-            <span className="name">{st.step} · {st.description}</span>
-            <div className="track">
-              <div className="seg" style={{ left: `${leftPct}%`, width: `${Math.max(widthPct, 0.4)}%`, background: color }} />
-            </div>
-            {/* seconds like the total in the header: a waterfall only works
-                if the parts visibly add up to the whole */}
-            <span className="val">{fmtSec(st.duration_ms)}</span>
+    <>
+      <div className="waterfall-legend">
+        {lanes.length > 1 && (
+          <div className="winpick" role="group" aria-label="lane">
+            <button className={laneFilter === "all" ? "active" : ""}
+                    onClick={() => setLaneFilter("all")}>All lanes</button>
+            {lanes.map((ln) => (
+              <button key={ln} className={laneFilter === ln ? "active" : ""}
+                      onClick={() => setLaneFilter(ln)}
+                      title={ln === 0
+                        ? "main lane — forks, joins, and defines the cycle"
+                        : `parallel lane ${ln}`}>
+                {ln === 0 ? "Lane 0 · main" : `Lane ${ln}`}
+              </button>
+            ))}
           </div>
-        );
-      })}
-    </div>
+        )}
+        {sameScanCount > 0 && (
+          <span className="muted" style={{ fontSize: 13 }}>
+            {sameScanCount} step{sameScanCount === 1 ? "" : "s"} completed within a single
+            PLC scan — no measurable duration, shown as ◆
+          </span>
+        )}
+      </div>
+      <div className="waterfall">
+        {steps.map((st, i) => {
+          const offset = Math.max(0, Date.parse(st.start_ts) - t0);
+          const leftPct = Math.min(100, (100 * offset) / total);
+          const widthPct = Math.min(100 - leftPct, (100 * st.duration_ms) / total);
+          const color = st.was_faulted ? "var(--st-down)"
+            : st.duration_ms === longest ? "var(--st-starved)" : "var(--grounded)";
+          const kind = stepKindLabel(st.kind);
+          const lane = st.lane ?? 0;
+          const branch = st.branch_index ?? -1;
+          return (
+            <div className={`row${st.same_scan ? " same-scan" : ""}`} key={i}
+                 title={st.description}>
+              <span className="name">
+                {lanes.length > 1 && (
+                  <span className="lane-tag" data-lane={lane}
+                        title={lane === 0 ? "main lane" : `parallel lane ${lane}`}>
+                    L{lane}
+                  </span>
+                )}
+                <span className={isStepSentinel(st.step) ? "muted" : undefined}>
+                  {stepLabel(st.step)}
+                </span>
+                {/* no dangling separator: a lane-opening record leaves the
+                    departing step's description empty, because there was no
+                    step there to describe -- and stepDescOf also drops the ones
+                    that only repeat the step or the branch */}
+                {stepDescOf(st) && ` · ${stepDescOf(st)}`}
+              </span>
+              <div className="track">
+                {st.same_scan
+                  // A zero-width bar would be invisible and a padded one would
+                  // lie about the duration. A diamond at the instant it ran is
+                  // honest about both.
+                  ? <span className="marker" style={{ left: `${leftPct}%` }}>◆</span>
+                  : <div className="seg" style={{
+                      left: `${leftPct}%`,
+                      width: `${Math.max(widthPct, 0.4)}%`,
+                      background: color,
+                    }} />}
+              </div>
+              <span className="branch" title={
+                branch >= 0
+                  ? `branch ${branch} satisfied → step ${st.branch_taken}`
+                  : kind
+                    ? `${kind}: no branch involved → step ${st.branch_taken}`
+                    : "no branch resolved (pre-v6 PLC, or forced jump / fault / reset)"
+              }>
+                {st.branch_taken
+                  ? <>{branch >= 0 && <span className="bidx">b{branch}</span>}
+                      <span className="arrow">→</span>{stepLabel(st.branch_taken)}</>
+                  : "—"}
+                {kind && <span className="kind">{kind}</span>}
+                {st.bypassed && (
+                  <span className="kind" style={{ background: "var(--st-starved)" }}
+                        title="advanced only because a permissive was bypassed">
+                    bypassed
+                  </span>
+                )}
+              </span>
+              {/* Steps get fmtMs, NOT the header's seconds-only fmtSec. A cycle
+                  total is always seconds-scale, but a step ranges from a few
+                  milliseconds to minutes, and forcing seconds on it flattens the
+                  fast end to "0.00 s" — which reads as nothing happened rather
+                  than as a step that was genuinely brief. Matches the step
+                  history table and the step spread tiles. */}
+              <span className="val">{st.same_scan ? "—" : fmtMs(st.duration_ms)}</span>
+            </div>
+          );
+        })}
+      </div>
+    </>
   );
 }
 
@@ -763,7 +1168,7 @@ function Alarms({ l, s, e }: P) {
 
 // bits whose "on" state is bad (red) vs good (green); the rest are neutral
 const BAD_BITS = new Set(["fault", "step_fault", "ext_alarm", "unknown"]);
-const GOOD_BITS = new Set(["automatic", "running", "interlock_ok"]);
+const GOOD_BITS = new Set(["automatic", "running", "interlock_ok", "supervision_ok"]);
 
 function BitChip({ name, on, kind }: { name: string; on: boolean; kind: "status" | "mode" }) {
   let cls = "bitchip";
@@ -847,6 +1252,7 @@ function Debug({ l, s, e }: P) {
             <div className="kvgrid">
               <KV k="Alarm message" v={live.alarm_msg} mono />
               <KV k="Interlock fails" v={live.interlock_fails} mono />
+              <KV k="Supervision fails" v={live.supervision_fails ?? ""} mono />
               <KV k="Fault conditions" v={live.fault_conds} mono />
               <KV k="Waiting on (union of all branches)" v={live.waiting_on} mono />
               <KV k="Branch taken (v5)"
@@ -943,6 +1349,7 @@ function Debug({ l, s, e }: P) {
 function Config({ l, s, e }: P) {
   const q = useAsync(() => api.emConfig(l, s, e), [l, s, e]);
   const [displayName, setDisplayName] = useState("");
+  const [dispatcher, setDispatcher] = useState("");
   const [confirmed, setConfirmed] = useState(false);
   const [seqs, setSeqs] = useState<SeqConfig[]>([]);
   const [observed, setObserved] = useState<Record<number, string[]>>({});
@@ -955,6 +1362,7 @@ function Config({ l, s, e }: P) {
     if (!q.data) return;
     const c = q.data;
     setDisplayName(c.display_name);
+    setDispatcher(c.dispatcher_prog ?? "");
     setConfirmed(c.confirmed);
     const obs: Record<number, string[]> = {};
     for (const o of c.observed) obs[o.seq_index] = o.steps;
@@ -1007,7 +1415,8 @@ function Config({ l, s, e }: P) {
     }));
   const save = () => {
     setSaving(true); setSaved(false); setSaveErr(undefined);
-    api.saveEMConfig(l, s, e, { display_name: displayName, confirmed, sequences: seqs })
+    api.saveEMConfig(l, s, e, { display_name: displayName, confirmed, sequences: seqs,
+                                dispatcher_prog: dispatcher })
       .then(() => setSaved(true)).catch(setSaveErr).finally(() => setSaving(false));
   };
   const del = () => {
@@ -1026,6 +1435,19 @@ function Config({ l, s, e }: P) {
       <div className="cfg-field">
         <label>Display name</label>
         <input value={displayName} onChange={(ev) => setDisplayName(ev.target.value)} placeholder={c.em_label} />
+      </div>
+
+      <h3 className="cfg-sub">Robot task cycles</h3>
+      <div className="cfg-field">
+        <label>Dispatcher program</label>
+        <input value={dispatcher} onChange={(ev) => setDispatcher(ev.target.value)}
+               placeholder="PNS0001" />
+        <span className="cfg-help">
+          For a FANUC robot: the program that loops waiting for a task number from
+          the PLC. A task cycle is timed from execution leaving this program to it
+          returning, so a subprogram call stays part of the same cycle. Leave blank
+          on a PLC equipment module — nothing is measured until it is set.
+        </span>
       </div>
 
       <h3 className="cfg-sub">Sequences</h3>

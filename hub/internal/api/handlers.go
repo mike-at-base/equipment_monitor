@@ -76,7 +76,7 @@ func (s *Server) lineSummary(ctx context.Context, l *LineInfo, from, to time.Tim
 	if err != nil {
 		return nil, err
 	}
-	cycles, err := s.cycleStats(ctx, ids, from, to)
+	cycles, err := s.cycleStats(ctx, ids, from, to, "")
 	if err != nil {
 		return nil, err
 	}
@@ -392,20 +392,45 @@ func (s *Server) handleSteps(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	// ?by=end selects the steps that ENDED in the window instead of those that
+	// started in it, which is what a per-cycle view needs.
+	//
+	// A step's start_ts is derived (end - duration), so it drifts from the
+	// record spacing by however much time was not observable -- blank TP lines,
+	// sampling latency. A cycle's own bounds, though, ARE record ends. Selecting
+	// by start therefore mis-handles exactly the two boundary steps: on a real
+	// cycle the first step started 12 ms before the cycle and was dropped
+	// (leaving a 4 s hole where a WAIT belonged), while the dispatcher's wait for
+	// the NEXT task started 337 ms before the cycle ended and was pulled in,
+	// rendering a 15.7 s bar that was not part of the cycle at all.
+	//
+	// end > from AND end <= to is exact against those bounds: the step that ends
+	// where the cycle opens belongs to the previous cycle, and the step that ends
+	// where it closes is this cycle's last.
+	window := "start_ts >= $2 AND start_ts < $3"
+	if r.URL.Query().Get("by") == "end" {
+		window = "end_ts > $2 AND end_ts <= $3"
+	}
+
 	var total int
 	if err := s.pool.QueryRow(r.Context(), `
 	    SELECT COUNT(*) FROM step_event
-	    WHERE em_id=$1 AND start_ts >= $2 AND start_ts < $3`,
+	    WHERE em_id=$1 AND `+window,
 		em.ID, from, to).Scan(&total); err != nil {
 		httpErr(w, 500, err)
 		return
 	}
 
+	// Ordered by (start_ts, scan_count, lane) so a same-scan cascade keeps the
+	// order the PLC executed it in. Those steps share a start_ts to the
+	// millisecond — start_ts alone leaves their order to the planner.
 	rows, err := s.pool.Query(r.Context(), `
 	    SELECT start_ts, end_ts, seq_index, step_name, step_desc, duration_ms,
-	           was_faulted, branch_taken
-	    FROM step_event WHERE em_id=$1 AND start_ts >= $2 AND start_ts < $3
-	    ORDER BY start_ts DESC LIMIT $4 OFFSET $5`, em.ID, from, to, limit, offset)
+	           was_faulted, branch_taken, lane, branch_index, scan_count,
+	           same_scan, kind, bypassed
+	    FROM step_event WHERE em_id=$1 AND `+window+`
+	    ORDER BY start_ts DESC, scan_count DESC, lane ASC
+	    LIMIT $4 OFFSET $5`, em.ID, from, to, limit, offset)
 	if err != nil {
 		httpErr(w, 500, err)
 		return
@@ -422,12 +447,26 @@ func (s *Server) handleSteps(w http.ResponseWriter, r *http.Request) {
 		// v5: which branch the sequencer took out of this step ("" when the
 		// PLC predates v5 or no branch satisfied).
 		BranchTaken string `json:"branch_taken"`
+		// v6: simultaneous-step lane (0 = main lane, which forks/joins and
+		// defines cycle edges).
+		Lane int16 `json:"lane"`
+		// v6: WHICH branch fired, -1 when none. branch_taken names the
+		// destination, which is ambiguous when two branches share a nextStep.
+		BranchIndex int16 `json:"branch_index"`
+		// v6: PLC scan counter. Steps sharing it all completed in ONE scan.
+		ScanCount int64 `json:"scan_count"`
+		// v6: entered and left within one scan — invisible before the journal.
+		SameScan bool  `json:"same_scan"`
+		Bypassed bool  `json:"bypassed"`
+		Kind     int16 `json:"kind"`
 	}
 	out := []step{}
 	for rows.Next() {
 		var v step
 		if err := rows.Scan(&v.StartTs, &v.EndTs, &v.SeqIndex, &v.StepName,
-			&v.StepDesc, &v.DurationMs, &v.WasFaulted, &v.BranchTaken); err != nil {
+			&v.StepDesc, &v.DurationMs, &v.WasFaulted, &v.BranchTaken,
+			&v.Lane, &v.BranchIndex, &v.ScanCount, &v.SameScan, &v.Kind,
+			&v.Bypassed); err != nil {
 			httpErr(w, 500, err)
 			return
 		}
@@ -531,12 +570,13 @@ func (s *Server) handleCycleDetail(w http.ResponseWriter, r *http.Request) {
 	if _, ok := cycleMetrics[metric]; !ok {
 		metric = "total"
 	}
-	spread, err := s.cycleSpread(r.Context(), em.ID, from, to)
+	task := strings.TrimSpace(r.URL.Query().Get("task"))
+	spread, err := s.cycleSpread(r.Context(), em.ID, from, to, task)
 	if err != nil {
 		httpErr(w, 500, err)
 		return
 	}
-	hist, err := s.cycleHistogram(r.Context(), em.ID, from, to, metric)
+	hist, err := s.cycleHistogram(r.Context(), em.ID, from, to, metric, task)
 	if err != nil {
 		httpErr(w, 500, err)
 		return
@@ -549,13 +589,13 @@ func (s *Server) handleCycleDetail(w http.ResponseWriter, r *http.Request) {
 	if q := r.URL.Query().Get("bucket"); q != "" && q != "auto" {
 		bName, bDur = parseBucket(q)
 	}
-	drift, err := s.cycleDrift(r.Context(), em.ID, from, to, bDur, metric)
+	drift, err := s.cycleDrift(r.Context(), em.ID, from, to, bDur, metric, task)
 	if err != nil {
 		httpErr(w, 500, err)
 		return
 	}
 	writeJSON(w, map[string]any{
-		"from": from, "to": to, "metric": metric,
+		"from": from, "to": to, "metric": metric, "task": task,
 		"spread": spread, "histogram": hist, "bucket": bName, "drift": drift,
 	})
 }
@@ -570,15 +610,26 @@ func (s *Server) handleCycles(w http.ResponseWriter, r *http.Request) {
 		httpErr(w, 400, err)
 		return
 	}
-	stats, err := s.cycleStats(r.Context(), []int{em.ID}, from, to)
+	task := strings.TrimSpace(r.URL.Query().Get("task"))
+	stats, err := s.cycleStats(r.Context(), []int{em.ID}, from, to, task)
 	if err != nil {
 		httpErr(w, 500, err)
 		return
 	}
+	tf, ta := taskFilter(task, 4)
+	// movingMsSQL is a correlated sum of the overlap between this cycle and the
+	// robot's 'moving' mode intervals. That is what makes "how much of the cycle
+	// was motion" answerable without knowing what the program contains -- the
+	// robot reports only whether it is moving, and the intervals are exact, so
+	// clipping them to the cycle window gives real milliseconds rather than a
+	// ratio of samples.
 	rows, err := s.pool.Query(r.Context(), `
-	    SELECT start_ts, end_ts, seq_index, work_ms, exchange_ms, total_ms, interrupted
-	    FROM cycle WHERE em_id=$1 AND start_ts >= $2 AND start_ts < $3
-	    ORDER BY start_ts DESC LIMIT 2000`, em.ID, from, to)
+	    SELECT c.start_ts, c.end_ts, c.seq_index, c.work_ms, c.exchange_ms,
+	           c.total_ms, c.interrupted, c.task_prog, c.task_no,
+	           `+movingMsSQL+`
+	    FROM cycle c WHERE c.em_id=$1 AND c.start_ts >= $2 AND c.start_ts < $3`+tf+`
+	    ORDER BY c.start_ts DESC LIMIT 2000`,
+		append([]any{em.ID, from, to}, ta...)...)
 	if err != nil {
 		httpErr(w, 500, err)
 		return
@@ -592,18 +643,26 @@ func (s *Server) handleCycles(w http.ResponseWriter, r *http.Request) {
 		ExchangeMs  *int64    `json:"exchange_ms,omitempty"`
 		TotalMs     int64     `json:"total_ms"`
 		Interrupted bool      `json:"interrupted"`
+		TaskProg    string    `json:"task_prog,omitempty"`
+		TaskNo      int       `json:"task_no,omitempty"`
+		MovingMs    *int64    `json:"moving_ms,omitempty"`
 	}
 	out := []cyc{}
 	for rows.Next() {
 		var v cyc
 		if err := rows.Scan(&v.StartTs, &v.EndTs, &v.SeqIndex, &v.WorkMs,
-			&v.ExchangeMs, &v.TotalMs, &v.Interrupted); err != nil {
+			&v.ExchangeMs, &v.TotalMs, &v.Interrupted, &v.TaskProg, &v.TaskNo,
+			&v.MovingMs); err != nil {
 			httpErr(w, 500, err)
 			return
 		}
 		out = append(out, v)
 	}
-	writeJSON(w, map[string]any{"stats": stats, "cycles": out})
+	if err := rows.Err(); err != nil {
+		httpErr(w, 500, err)
+		return
+	}
+	writeJSON(w, map[string]any{"stats": stats, "cycles": out, "task": task})
 }
 
 // handleThroughput returns cycle counts bucketed by ?bucket=15m|30m|1h
@@ -619,7 +678,8 @@ func (s *Server) handleThroughput(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	name, dur := parseBucket(r.URL.Query().Get("bucket"))
-	buckets, err := s.cycleThroughput(r.Context(), []int{em.ID}, from, to, dur)
+	buckets, err := s.cycleThroughput(r.Context(), []int{em.ID}, from, to, dur,
+		strings.TrimSpace(r.URL.Query().Get("task")))
 	if err != nil {
 		httpErr(w, 500, err)
 		return
@@ -869,15 +929,15 @@ func (s *Server) handleGetConfig(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ctx := r.Context()
-	var displayName, lineName string
+	var displayName, lineName, dispatcher string
 	var confirmed bool
 	var wireVer int
 	err := s.pool.QueryRow(ctx, `
-	    SELECT e.display_name, e.confirmed, e.wire_version, l.name
+	    SELECT e.display_name, e.confirmed, e.wire_version, e.dispatcher_prog, l.name
 	    FROM em e JOIN station st ON st.id = e.station_id
 	             JOIN line l ON l.id = st.line_id
 	    WHERE e.id = $1`,
-		em.ID).Scan(&displayName, &confirmed, &wireVer, &lineName)
+		em.ID).Scan(&displayName, &confirmed, &wireVer, &dispatcher, &lineName)
 	if err != nil {
 		httpErr(w, 500, err)
 		return
@@ -939,7 +999,8 @@ func (s *Server) handleGetConfig(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, map[string]any{
 		"station": em.Station, "em_label": em.Label, "line": lineName,
 		"display_name": displayName, "confirmed": confirmed, "wire_version": wireVer,
-		"sequences": seqs, "observed": obs,
+		"dispatcher_prog": dispatcher,
+		"sequences":       seqs, "observed": obs,
 	})
 }
 
@@ -954,6 +1015,9 @@ func (s *Server) handleSaveConfig(w http.ResponseWriter, r *http.Request) {
 		DisplayName string         `json:"display_name"`
 		Confirmed   bool           `json:"confirmed"`
 		Sequences   []seqConfigDTO `json:"sequences"`
+		// Pointer, not string: a client that does not know about this field
+		// must not blank it by omitting it.
+		DispatcherProg *string `json:"dispatcher_prog"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		httpErr(w, 400, jsonErr("invalid body: "+err.Error()))
@@ -965,6 +1029,14 @@ func (s *Server) handleSaveConfig(w http.ResponseWriter, r *http.Request) {
 		body.DisplayName, body.Confirmed, em.ID); err != nil {
 		httpErr(w, 500, err)
 		return
+	}
+	if body.DispatcherProg != nil {
+		if _, err := s.pool.Exec(ctx,
+			`UPDATE em SET dispatcher_prog=$1 WHERE id=$2`,
+			strings.TrimSpace(*body.DispatcherProg), em.ID); err != nil {
+			httpErr(w, 500, err)
+			return
+		}
 	}
 	for _, sq := range body.Sequences {
 		if _, err := s.pool.Exec(ctx, `

@@ -19,6 +19,7 @@ from __future__ import annotations
 import argparse
 import datetime as dt
 import io
+import itertools
 import json
 import random
 
@@ -99,6 +100,40 @@ STEPS = [
     ("40", "Quality check", 6.0, 1.5),
     ("45", "Purge nozzle", 5.0, 1.0),  # tagged NVA on the EMs that have it
     ("50", "Release part", 3.0, 1.0),
+]
+
+# ── wire v6 shape ─────────────────────────────────────────────────────────
+# A v6 PLC records step hand-offs in a journal rather than being sampled, which
+# makes three things representable that simply were not before. Seeded data has
+# to contain all three, or the pages that render them look broken rather than
+# empty.
+KIND_TRANSITION, KIND_FORK, KIND_JOIN, KIND_FORCED = 1, 2, 3, 4
+
+# Which branch fires out of each main-lane step, and how it hands off. -1 means
+# no branch was involved. "30" forks the parallel lanes and "40" merges them.
+STEP_V6 = {
+    "10": (0, KIND_TRANSITION),
+    "20": (0, KIND_TRANSITION),
+    "30": (-1, KIND_FORK),
+    "40": (-1, KIND_JOIN),
+    "45": (0, KIND_TRANSITION),
+    "50": (2, KIND_TRANSITION),  # a later branch, so branch != 0 appears
+}
+
+# Steps that complete inside ONE PLC scan, injected after "20". These are the
+# reason the journal exists: they have no measurable duration and never appeared
+# in any sampled snapshot, so before v6 they were absent from history entirely.
+# They share the scan counter of the step whose hand-off started the cascade.
+SAME_SCAN_AFTER_20 = [
+    ("25", "Verify clamp feedback", 1),
+    ("26", "Arm interlock latch", 0),
+]
+
+# Parallel lanes opened by the fork at "30" and merged at the join in "40".
+# (lane, step, description, share of the forking step's duration)
+PARALLEL_LANES = [
+    (1, "310", "Weld pass", 0.55),
+    (2, "320", "Dispense bead", 0.40),
 ]
 
 FAULTS = [
@@ -259,6 +294,10 @@ def generate(em_id: int, prof: Profile, windows, buffers) -> None:
     rng = prof.rng
     states, steps, cycles, episodes, ops = buffers
     steps_used = [s for s in STEPS if s[0] != "45" or prof.has_nva]
+    # Stands in for the PLC's per-scan counter. Steps sharing a value completed
+    # in the same scan; it is the only thing that distinguishes a cascade from a
+    # sequence of steps that merely happened quickly.
+    scan_seq = itertools.count(1)
     total_span = (windows[-1][1] - windows[0][0]).total_seconds() if windows else 1
 
     for w_start, w_end in windows:
@@ -307,11 +346,37 @@ def generate(em_id: int, prof: Profile, windows, buffers) -> None:
 
             st = t
             nva_ms = 0
-            for (name, desc, _, _), wgt in zip(steps_used, weights):
+            order = [s[0] for s in steps_used]
+            for idx, ((name, desc, _, _), wgt) in enumerate(zip(steps_used, weights)):
                 dur = wgt * scale
                 s_end = st + dt.timedelta(seconds=dur)
+                branch, kind = STEP_V6.get(name, (0, KIND_TRANSITION))
+                nxt = order[idx + 1] if idx + 1 < len(order) else order[0]
+                scan = next(scan_seq)
                 steps.append((st, em_id, s_end, 1, name, desc,
-                              int(dur * 1000), False, ""))
+                              int(dur * 1000), False, nxt,
+                              0, branch, scan, False, kind))
+
+                if name == "30":
+                    # The fork's parallel lanes run concurrently with "30", so
+                    # they share its span rather than extending the cycle. Their
+                    # rows land on lanes 1..n and only lane 0 defines the cycle.
+                    for lane, l_name, l_desc, share in PARALLEL_LANES:
+                        l_dur = dur * share
+                        steps.append((st, em_id, st + dt.timedelta(seconds=l_dur), 1,
+                                      l_name, l_desc, int(l_dur * 1000), False,
+                                      "STEP_FINAL_SIMULTANEOUS",
+                                      lane, 0, scan, False, KIND_TRANSITION))
+
+                if name == "20":
+                    # The same-scan cascade: zero duration, sharing the scan
+                    # counter of the hand-off that triggered it, all stamped at
+                    # the instant "20" ended.
+                    for ss_name, ss_desc, ss_branch in SAME_SCAN_AFTER_20:
+                        steps.append((s_end, em_id, s_end, 1, ss_name, ss_desc,
+                                      0, False, "30",
+                                      0, ss_branch, scan, True, KIND_TRANSITION))
+
                 if name == "45":
                     nva_ms = int(dur * 1000)
                 st = s_end
@@ -429,7 +494,8 @@ def main() -> int:
     copy_in(cur, "state_interval",
             "start_ts,em_id,end_ts,state,reason_type,reason,seq_index,step_name,ack_ts", states)
     copy_in(cur, "step_event",
-            "start_ts,em_id,end_ts,seq_index,step_name,step_desc,duration_ms,was_faulted,branch_taken", steps)
+            "start_ts,em_id,end_ts,seq_index,step_name,step_desc,duration_ms,"
+            "was_faulted,branch_taken,lane,branch_index,scan_count,same_scan,kind", steps)
     copy_in(cur, "cycle",
             "start_ts,em_id,end_ts,seq_index,work_end_ts,work_ms,exchange_ms,total_ms,interrupted", cycles)
     copy_in(cur, "down_episode",

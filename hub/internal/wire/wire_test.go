@@ -68,9 +68,10 @@ func TestDecodeV5BranchAttribution(t *testing.T) {
 	raw := BuildTestV5(MsgEvent, 0, 0, 1, 1, "240", "", "", "", "",
 		"dispense work state complete; 7 stacks; 8 stacks", "CELL1",
 		"250", "7 stacks; 8 stacks", time.Now())
-	if len(raw) != PayloadLenV5 || raw[0] != CurrentVersion {
-		t.Fatalf("v5 payload len=%d ver=%d, want %d/%d",
-			len(raw), raw[0], PayloadLenV5, CurrentVersion)
+	// A v5 datagram says 5. This asserted CurrentVersion, which pinned the
+	// helper's mislabel in place when CurrentVersion moved on to 6.
+	if len(raw) != PayloadLenV5 || raw[0] != 5 {
+		t.Fatalf("v5 payload len=%d ver=%d, want %d/5", len(raw), raw[0], PayloadLenV5)
 	}
 	d, err := Decode(raw)
 	if err != nil {
@@ -108,7 +109,7 @@ func TestDecodeV4StillAcceptedAfterV5(t *testing.T) {
 func TestDecodeForwardCompat(t *testing.T) {
 	raw := BuildTestLine(MsgEvent, 0, 0, 1, 1, "40", "", "", "", "", "",
 		"MOD2", time.Now())
-	raw[0] = 9                         // pretend a future wire version
+	raw[0] = 9                          // pretend a future wire version
 	raw = append(raw, 0xAA, 0xBB, 0xCC) // extra trailing bytes we don't understand
 	d, err := Decode(raw)
 	if err != nil {

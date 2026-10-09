@@ -5,8 +5,8 @@ import (
 	"testing"
 )
 
-func leaf(em string) Node          { return Node{EM: em} }
-func all(ch ...Node) Node          { return Node{K: K{All: true}, Children: ch} }
+func leaf(em string) Node            { return Node{EM: em} }
+func all(ch ...Node) Node            { return Node{K: K{All: true}, Children: ch} }
 func atLeast(k int, ch ...Node) Node { return Node{K: K{N: k}, Children: ch} }
 
 // The motivating case: one mag down for the ENTIRE window (0% availability)
@@ -33,7 +33,7 @@ func TestRedundantChildFullyDown(t *testing.T) {
 func TestOverlappingOutages(t *testing.T) {
 	root := atLeast(1, leaf("A"), leaf("B"))
 	ups := map[string][]Span{
-		"A": {{60, 1000}},          // A down [0,60)
+		"A": {{60, 1000}},           // A down [0,60)
 		"B": {{0, 40}, {100, 1000}}, // B down [40,100)
 	}
 	res := Eval(&root, ups, 0, 1000)
@@ -74,8 +74,8 @@ func TestKofN(t *testing.T) {
 	root := atLeast(2, leaf("A"), leaf("B"), leaf("C"))
 	ups := map[string][]Span{
 		"A": {{0, 1000}},
-		"B": {{0, 400}},  // down from 400
-		"C": {{0, 700}},  // down from 700
+		"B": {{0, 400}}, // down from 400
+		"C": {{0, 700}}, // down from 700
 	}
 	// 2-of-3: up while >=2 up -> [0,700); down [700,1000) (only A up)
 	res := Eval(&root, ups, 0, 1000)

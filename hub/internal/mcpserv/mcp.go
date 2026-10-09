@@ -99,7 +99,7 @@ func tools() []tool {
 			path:        func(map[string]any) string { return "/api/v2/live" },
 		},
 		{
-			Name: "line_summary",
+			Name:        "line_summary",
 			Description: "Full performance summary of one line over a window. availability_pct and top_down_reasons are COMPOSED (k-of-n time-domain): they describe real line downtime, so N EMs sharing one reason for T minutes contribute T minutes — not N×T. em_avg_availability_pct is the old independent-EM average (usually pessimistic). Also returns minutes per state (EM-summed, display only), cycle stats, flow losses, mode context, MTTR, and per-EM breakdown. Prefer availability_pct + top_down_reasons when answering how the line is running.",
 			InputSchema: json.RawMessage(`{"type":"object","required":["line"],"properties":{"line":{"type":"string","description":"line name, e.g. CELL1"},` + windowProp() + `}}`),
 			path: func(a map[string]any) string {
@@ -107,7 +107,7 @@ func tools() []tool {
 			},
 		},
 		{
-			Name: "compare_lines",
+			Name:        "compare_lines",
 			Description: "Decomposed comparison of two lines over the same window — THE tool for questions like 'why is line A running better than line B'. Returns both full summaries plus a delta (availability, cycles, cycle p50, down/starved/blocked minutes). Cite the reason texts and per-station flow losses when explaining the difference.",
 			InputSchema: json.RawMessage(`{"type":"object","required":["a","b"],"properties":{"a":{"type":"string"},"b":{"type":"string"},` + windowProp() + `}}`),
 			path: func(args map[string]any) string {

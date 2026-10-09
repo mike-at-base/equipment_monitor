@@ -8,18 +8,18 @@ import "time"
 
 // EM states (state_interval.state)
 const (
-	StateProductive  = "productive"
-	StateStandby     = "standby"
-	StatePaused      = "paused"
-	StateManual      = "manual"
-	StateDown        = "down"
-	StateStarved     = "starved"
-	StateBlocked     = "blocked"
+	StateProductive = "productive"
+	StateStandby    = "standby"
+	StatePaused     = "paused"
+	StateManual     = "manual"
+	StateDown       = "down"
+	StateStarved    = "starved"
+	StateBlocked    = "blocked"
 	// Non-value-added: the equipment is running and healthy but the step is
 	// not adding value (purge, prime, clean, calibrate). A lean/VSM concept,
 	// NOT one of the six SEMI E10 states — E10 would split these between
 	// Scheduled Downtime and Productive/Rework. Counted as AVAILABLE.
-	StateNVA = "nva"
+	StateNVA         = "nva"
 	StateProcessWait = "process_wait"
 	StateWait        = "wait"
 	StateOffline     = "offline"
@@ -29,9 +29,12 @@ const (
 const (
 	ReasonStepFault = "step_fault"
 	ReasonInterlock = "interlock"
-	ReasonFault     = "fault"
-	ReasonPause     = "paused"
-	ReasonFlow      = "flow"
+	// ReasonSupervision: a supervision is not OK, so the sequence cannot
+	// advance a step (v7 EmTelemetrySource 0.2.0+).
+	ReasonSupervision = "supervision"
+	ReasonFault       = "fault"
+	ReasonPause       = "paused"
+	ReasonFlow        = "flow"
 )
 
 type StateInterval struct {
@@ -59,6 +62,34 @@ type StepEvent struct {
 	// step. "" when the PLC is pre-v5, or when the step ended without any
 	// branch satisfying (forced jump, fault, reset).
 	BranchTaken string
+
+	// v6 fields, from the PLC step journal. On a pre-v6 PLC these keep their
+	// zero values: Lane 0, BranchIndex -1, Kind 0 — a single-lane machine whose
+	// branch is unknown, which is exactly what a v5 datagram describes.
+	//
+	// Lane is the simultaneous-step index; 0 is the main lane that forks, joins,
+	// and defines cycle edges.
+	Lane int16
+	// BranchIndex is WHICH branch fired, not just where it went. Two branches
+	// may share a nextStep, so BranchTaken alone cannot identify the path.
+	// -1 when no branch was involved (forced jump, stop, retry).
+	BranchIndex int16
+	// ScanCount groups steps executed in the same PLC scan. Steps sharing it
+	// did not happen in sequence over time — they all completed inside one scan.
+	ScanCount int64
+	// SameScan marks a step entered AND left within one scan. Its duration is
+	// genuinely ~0 and it never appeared in any sampled snapshot; before the
+	// journal existed these steps were invisible.
+	SameScan bool
+	// Bypassed marks a step that advanced only because a permissive condition
+	// was bypassed. It is NOT "a bypass was configured" -- the PLC sets it only
+	// where the bypass actually carried the transition, so a bypass sitting on a
+	// condition that was already true does not flag the step. Without it a
+	// bypassed run is indistinguishable in history from a clean one, because the
+	// reason strings deliberately omit bypassed conditions.
+	Bypassed bool
+	// Kind is wire.KindTransition / KindFork / KindJoin / KindForced.
+	Kind int16
 }
 
 type Cycle struct {
@@ -71,6 +102,16 @@ type Cycle struct {
 	ExchangeMs  *int64
 	TotalMs     int64
 	Interrupted bool // down/manual occurred within the cycle
+
+	// Robot cycles. A robot's dispatcher program (typically PNS0001) loops
+	// waiting for a task number from the PLC and calls the matching program, so
+	// a cycle is the span between leaving the dispatcher and returning to it.
+	//
+	// TaskProg is AUTHORITATIVE: it is what actually ran. TaskNo is only what the
+	// PLC called it. Keeping both means remapping a task number on the robot
+	// shows up as two distinct rows instead of silently rewriting history.
+	TaskProg string
+	TaskNo   int
 }
 
 type ModeInterval struct {

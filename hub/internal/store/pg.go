@@ -95,7 +95,13 @@ var ddl = []string{
 	    step_desc TEXT NOT NULL DEFAULT '',
 	    duration_ms BIGINT NOT NULL,
 	    was_faulted BOOL NOT NULL DEFAULT FALSE,
-	    branch_taken TEXT NOT NULL DEFAULT '')`,
+	    branch_taken TEXT NOT NULL DEFAULT '',
+	    lane SMALLINT NOT NULL DEFAULT 0,
+	    branch_index SMALLINT NOT NULL DEFAULT -1,
+	    scan_count BIGINT NOT NULL DEFAULT 0,
+	    same_scan BOOL NOT NULL DEFAULT FALSE,
+	    bypassed BOOL NOT NULL DEFAULT FALSE,
+	    kind SMALLINT NOT NULL DEFAULT 0)`,
 	`CREATE TABLE IF NOT EXISTS cycle (
 	    start_ts TIMESTAMPTZ NOT NULL,
 	    em_id INT NOT NULL,
@@ -164,6 +170,28 @@ var migrations = []string{
 	// '' for pre-v5 PLCs and for steps that ended without a branch
 	// satisfying (forced jump, fault, reset).
 	`ALTER TABLE step_event ADD COLUMN IF NOT EXISTS branch_taken TEXT NOT NULL DEFAULT ''`,
+	// v6: the PLC step journal. Steps can now be simultaneous (lane) and a
+	// hand-off can cascade through several steps inside ONE scan (scan_count,
+	// same_scan) — those steps used to be invisible, because only the last one
+	// of the cascade was left in the interface at end of scan. branch_index says
+	// WHICH branch fired, which branch_taken cannot when two branches share a
+	// destination. Defaults describe a pre-v6 PLC exactly: main lane, unknown
+	// branch, observed rather than same-scan.
+	`ALTER TABLE step_event ADD COLUMN IF NOT EXISTS lane SMALLINT NOT NULL DEFAULT 0`,
+	`ALTER TABLE step_event ADD COLUMN IF NOT EXISTS branch_index SMALLINT NOT NULL DEFAULT -1`,
+	`ALTER TABLE step_event ADD COLUMN IF NOT EXISTS scan_count BIGINT NOT NULL DEFAULT 0`,
+	`ALTER TABLE step_event ADD COLUMN IF NOT EXISTS same_scan BOOL NOT NULL DEFAULT FALSE`,
+	// A step that only advanced because a permissive was bypassed. Defaults
+	// false, which is right for every row written before the PLC reported it.
+	`ALTER TABLE step_event ADD COLUMN IF NOT EXISTS bypassed BOOL NOT NULL DEFAULT FALSE`,
+	`ALTER TABLE step_event ADD COLUMN IF NOT EXISTS kind SMALLINT NOT NULL DEFAULT 0`,
+	// Robot cycles: which program ran, and what the PLC called it. task_prog is
+	// the authoritative identity; task_no is the PLC's label and may be remapped.
+	`ALTER TABLE cycle ADD COLUMN IF NOT EXISTS task_prog TEXT NOT NULL DEFAULT ''`,
+	`ALTER TABLE cycle ADD COLUMN IF NOT EXISTS task_no INT NOT NULL DEFAULT -1`,
+	// The dispatcher program name, per EM. Blank disables robot cycle detection
+	// entirely -- nothing is inferred until a site says which program dispatches.
+	`ALTER TABLE em ADD COLUMN IF NOT EXISTS dispatcher_prog TEXT NOT NULL DEFAULT ''`,
 }
 
 var indexes = []string{
@@ -310,6 +338,7 @@ type EMRec struct {
 	DisplayName string
 	Confirmed   bool
 	Sequences   []SeqConfig
+	Dispatcher  string // robot only: dispatcher program bounding a task cycle
 }
 
 type StationRec struct {
@@ -383,6 +412,15 @@ func (p *PG) SeqConfigFor(ctx context.Context, emID int) ([]SeqConfig, error) {
 	return out, rows.Err()
 }
 
+// DispatcherFor returns one EM's dispatcher program (for live tracker reload
+// after a UI edit).
+func (p *PG) DispatcherFor(ctx context.Context, emID int) (string, error) {
+	var prog string
+	err := p.pool.QueryRow(ctx,
+		`SELECT dispatcher_prog FROM em WHERE id = $1`, emID).Scan(&prog)
+	return prog, err
+}
+
 // LoadHierarchy returns the enabled line -> station -> EM -> sequence tree
 // from the DB — the sole source of truth (auto-discovered + UI edits).
 func (p *PG) LoadHierarchy(ctx context.Context) ([]LineRec, error) {
@@ -416,7 +454,7 @@ func (p *PG) LoadHierarchy(ctx context.Context) ([]LineRec, error) {
 
 	rows, err := p.pool.Query(ctx, `
 	    SELECT l.name, l.display_name, s.name, s.display_name, COALESCE(p.name,''),
-	           e.id, e.em_label, e.display_name, e.confirmed
+	           e.id, e.em_label, e.display_name, e.confirmed, e.dispatcher_prog
 	    FROM line l
 	    JOIN station s ON s.line_id = l.id
 	    JOIN em e ON e.station_id = s.id
@@ -434,7 +472,7 @@ func (p *PG) LoadHierarchy(ctx context.Context) ([]LineRec, error) {
 		var lineName, lineDisp, stName, stDisp, plcName string
 		var em EMRec
 		if err := rows.Scan(&lineName, &lineDisp, &stName, &stDisp, &plcName,
-			&em.ID, &em.EMLabel, &em.DisplayName, &em.Confirmed); err != nil {
+			&em.ID, &em.EMLabel, &em.DisplayName, &em.Confirmed, &em.Dispatcher); err != nil {
 			return nil, err
 		}
 		em.Sequences = seqByEM[em.ID]
@@ -468,7 +506,7 @@ type SeqConfig struct {
 	Name                      string
 	IsProduction              bool
 	CycleStart, CycleComplete string
-	NVASteps        []string // E10 scheduled downtime (purge/prime/clean)
+	NVASteps                  []string // E10 scheduled downtime (purge/prime/clean)
 	StarvedSteps              []string // steps that mean "waiting on upstream"
 	BlockedSteps              []string // steps that mean "waiting on downstream"
 }
@@ -578,18 +616,22 @@ func (p *PG) flush(rows []row) error {
 		case 'e':
 			batch.Queue(`INSERT INTO step_event
 			    (start_ts, em_id, end_ts, seq_index, step_name, step_desc,
-			     duration_ms, was_faulted, branch_taken)
-			    VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)`,
+			     duration_ms, was_faulted, branch_taken,
+			     lane, branch_index, scan_count, same_scan, kind, bypassed)
+			    VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)`,
 				r.se.StartTs, r.se.EMID, r.se.EndTs, r.se.SeqIndex,
 				r.se.StepName, r.se.StepDesc, r.se.DurationMs, r.se.WasFaulted,
-				r.se.BranchTaken)
+				r.se.BranchTaken,
+				r.se.Lane, r.se.BranchIndex, r.se.ScanCount, r.se.SameScan, r.se.Kind,
+				r.se.Bypassed)
 		case 'c':
 			batch.Queue(`INSERT INTO cycle
 			    (start_ts, em_id, end_ts, seq_index, work_end_ts, work_ms,
-			     exchange_ms, total_ms, interrupted)
-			    VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)`,
+			     exchange_ms, total_ms, interrupted, task_prog, task_no)
+			    VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)`,
 				r.cy.StartTs, r.cy.EMID, r.cy.EndTs, r.cy.SeqIndex,
-				r.cy.WorkEndTs, r.cy.WorkMs, r.cy.ExchangeMs, r.cy.TotalMs, r.cy.Interrupted)
+				r.cy.WorkEndTs, r.cy.WorkMs, r.cy.ExchangeMs, r.cy.TotalMs, r.cy.Interrupted,
+				r.cy.TaskProg, r.cy.TaskNo)
 		case 'm':
 			batch.Queue(`INSERT INTO mode_interval (start_ts, em_id, end_ts, flag)
 			    VALUES ($1,$2,$3,$4)`,
