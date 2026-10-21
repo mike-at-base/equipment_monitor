@@ -92,7 +92,8 @@ flag (F[100]) to be set ON on the pendant once, and waits.
 | client tag C3 is in use | Run again with `--tags 5,6` (any two free tags). |
 | EMTELEM did not stop | Set the stop flag the message names ON, or cycle power, and run again. |
 | EMTELEM or EMTLOG is paused | With the cell stopped: FCTN > ABORT ALL (or cycle power), and run again. |
-| could not delete ... still running? | Run `deploy.py stop`, or cycle power, and run again. |
+| ... is the program selected on the pendant | On the pendant, SELECT any other program, and run again. |
+| could not delete ... | Run `deploy.py stop`, or cycle power, and run again. |
 | hub has not seen it | Tags started? Hub address right? The robot must reach the hub on port 15021. |
 
 ## For controls engineers

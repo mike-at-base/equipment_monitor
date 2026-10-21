@@ -206,10 +206,13 @@ def ftp_text(f: ftplib.FTP, name: str) -> str:
     return b"".join(chunks).decode("latin-1", "replace")
 
 
-def ftp_delete(f: ftplib.FTP, prog: str):
-    """Delete a KAREL program and its variables. The .pc goes first: while the
-    program is loaded the controller refuses its .vr ("Variable used by other
-    program"). Missing files ("Program does not exist", "File not found") are fine."""
+def ftp_delete(f: ftplib.FTP, prog: str) -> bool:
+    """Delete a KAREL program and its variables; False when the controller
+    refuses because the program is in use ("Specified program is in use": it is
+    the pendant's selected program, aborted or not). The .pc goes first: while
+    the program is loaded the controller refuses its .vr ("Variable used by
+    other program"). Missing files ("Program does not exist", "File not found")
+    are fine."""
     for ext in (".pc", ".vr"):
         try:
             f.sendcmd("DELE " + prog + ext)
@@ -217,7 +220,10 @@ def ftp_delete(f: ftplib.FTP, prog: str):
             msg = str(e).strip()
             if "does not exist" in msg or "not found" in msg.lower():
                 continue
-            raise Stop(f"could not delete {prog}{ext} ({msg}); is it still running?")
+            if "in use" in msg or "used by" in msg:
+                return False
+            raise Stop(f"could not delete {prog}{ext} ({msg})")
+    return True
 
 
 def series_of(banner: str):
@@ -355,9 +361,14 @@ def load(r: Robot, series: str, clean: bool):
     try:
         f.voidcmd("TYPE I")
         if clean:
-            for p in PROGRAMS:
-                ftp_delete(f, p[:-3])
-            say("OK", "deleted the old programs and their variables")
+            # A program the controller will not delete is loaded over instead,
+            # so the robot always ends up with the whole new version.
+            kept = [p[:-3].upper() for p in PROGRAMS if not ftp_delete(f, p[:-3])]
+            if kept:
+                say("WARN", f"{', '.join(kept)} could not be deleted (in use), so it was loaded over and "
+                            "keeps its old variables")
+            else:
+                say("OK", "deleted the old programs and their variables")
         for p in PROGRAMS:
             with open(os.path.join(HERE, "build", series, p), "rb") as fh:
                 try:
@@ -391,7 +402,7 @@ def configure(r: Robot, line, station, name, hub, port, tags):
     say("OK", f"identity {line} / {station} / {name} -> hub {hub}:{port}, tags C{c} + C{lg}")
     if not r.dry and r.storage("[EMTELEM]cfg_line") != "CMOS":
         say("WARN", "settings are in DRAM (left by an older version), so a cold start loses them:")
-        say("  ", "run install again with --clean")
+        say("  ", "run install again with --clean (with no EMTELEM program selected on the pendant)")
     moved = False
     for n, comment in ((c, "EMTELEM"), (lg, "EMTLOG")):
         env = f"$hostc_cfg[{n}]"
@@ -496,6 +507,13 @@ def cmd_install(row, args):
         if not clean and r.storage("[EMTELEM]cfg_line") == "DRAM":
             clean = True
             say("  ", "its settings are in DRAM (an older version), so it is reloaded clean; they are set again below")
+    if clean:
+        # The pendant's selected program cannot be deleted, even aborted; say so
+        # before changing anything.
+        sel = r.var("$tp_defprog")
+        if sel in [p[:-3].upper() for p in PROGRAMS]:
+            raise Stop(f"{sel} is the program selected on the pendant, so it cannot be deleted for the "
+                       "clean reload: SELECT any other program there, then run this again")
     if not args.yes and not args.dry_run:
         if input(f"  Install EMTELEM ({series} build) on {row['robot']}? [y/N] ").strip().lower() != "y":
             raise Skip()

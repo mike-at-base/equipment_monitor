@@ -332,6 +332,7 @@ V9.40, plus ROBOGUIDE):
   variables; `RETR` of a `.pc` is refused. `DELE x.vr` is refused while `x` is
   loaded ("Variable used by other program") — `DELE x.pc` first, then `DELE
   x.vr`, removes both; a missing file answers "Program does not exist" / "File
-  not found". The banner names the software, e.g. `[HandlingTool V9.40P/74]`.
+  not found". The pendant's selected program (`$TP_DEFPROG`) cannot be deleted,
+  even aborted: "550 Specified program is in use". The banner names the software, e.g. `[HandlingTool V9.40P/74]`.
 - An aborted task stays in the task list: only claim tracking slots for live
   tasks, and only TP tasks (`PG_MNEMONIC`) to keep `ATSHELL` and friends out.
