@@ -89,31 +89,16 @@ var StatusFlags = []struct {
 	{"supervision_ok", BitSupervisionOk},
 }
 
-// PLC modeBits occupy 0x0001..0x0040. Robot mode bits start at 0x0080 so both
-// share one flag list: trackModes only opens an interval for a bit that is
-// actually set, so a PLC EM never produces a robot row and vice versa. Sharing
-// the step_mode bit is deliberate -- a robot in step mode and a PLC in step mode
-// mean the same thing to reporting.
+// PLC modeBits. Robots have their own state model (internal/robot) and never
+// produce mode intervals here.
 const (
-	ModeIdle          = 0x0001
-	ModeStepMode      = 0x0002
-	ModeMesBypass     = 0x0004
-	ModeDryCycle      = 0x0008
-	ModeEndOfCycle    = 0x0010
-	ModePauseAtHome   = 0x0020
-	ModeRequestEntry  = 0x0040
-	ModeRobotT1       = 0x0080
-	ModeRobotT2       = 0x0100
-	ModeRobotAuto     = 0x0200
-	ModeRobotTPEnable = 0x0400
-	// ModeRobotMoving is $MOR_GRP[1].$ROB_MOVE: the arm actually in motion. As a
-	// mode interval this becomes an exact "% time moving" sum rather than a ratio
-	// of samples -- see clients/karel/ROBOT_TELEMETRY.md.
-	ModeRobotMoving = 0x0800
-	// ModeRobotHeld is TSK_HOLDCOND non-zero: blocked on a WAIT, DELAY or pending
-	// read. It does NOT distinguish a condition wait from a programmed delay;
-	// both are hold conditions.
-	ModeRobotHeld = 0x1000
+	ModeIdle         = 0x0001
+	ModeStepMode     = 0x0002
+	ModeMesBypass    = 0x0004
+	ModeDryCycle     = 0x0008
+	ModeEndOfCycle   = 0x0010
+	ModePauseAtHome  = 0x0020
+	ModeRequestEntry = 0x0040
 )
 
 // modeBits, in wire order
@@ -128,12 +113,6 @@ var ModeFlags = []struct {
 	{"end_of_cycle", ModeEndOfCycle},
 	{"pause_at_home", ModePauseAtHome},
 	{"request_entry", ModeRequestEntry},
-	{"t1", ModeRobotT1},
-	{"t2", ModeRobotT2},
-	{"auto", ModeRobotAuto},
-	{"tp_enabled", ModeRobotTPEnable},
-	{"moving", ModeRobotMoving},
-	{"held", ModeRobotHeld},
 }
 
 const (

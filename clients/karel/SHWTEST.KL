@@ -1,0 +1,583 @@
+PROGRAM shwtest
+--------------------------------------------------------------------------------
+-- shwtest -- does $SHELL_WRK track live execution?
+--
+-- Samples $SHELL_WRK and, ALONGSIDE IT, the live task position from
+-- GET_TSK_INFO. Every time either one changes, one tab-separated line is
+-- appended to RD:SHWLOG.DT with a microsecond timestamp.
+--
+-- Logging both is the whole point. $SHELL_WRK on its own cannot answer the
+-- question -- if it never moves you learn nothing about whether that is because
+-- the robot was idle or because the variable is latched. Side by side with
+-- TSK_ROUTNAME/TSK_LINENUM the file answers it directly:
+--
+--   * sh_line moves with tk_line, same timestamp  -> it tracks execution
+--   * sh_line moves only at program start/end     -> shell dispatch only
+--   * sh_line never moves while tk_line does      -> latched, useless for history
+--
+-- Timestamps are GET_USEC_TIM (microseconds), not GET_TIME. GET_TIME has 2 s
+-- resolution, which cannot distinguish "updated per line" from "updated once" --
+-- it would make the test unable to fail.
+--
+-- WHY RD: AND NOT MD:
+-- MD: is a virtual view of controller memory (programs, variables, logs). It
+-- does not take an arbitrary new text file. RD: is the RAM disk: writable,
+-- 133 KB total on this controller, and the conventional KAREL log target. It is
+-- VOLATILE -- a power cycle clears it, so pull the file before cycling.
+--
+-- Read the result back without a teach pendant:
+--   http://<robot>/KCL/type%20RD:SHWLOG.DT
+--
+-- Delete between runs (the program truncates on start anyway):
+--   http://<robot>/KCL/delete%20file%20RD:SHWLOG.DT
+--------------------------------------------------------------------------------
+%COMMENT = 'SHELL_WRK probe'
+%NOLOCKGROUP
+%NOBUSYLAMP
+%NOPAUSE = ERROR + COMMAND + TPENABLE
+%NOABORT = ERROR
+-- Naming ANY environment replaces the translator's default bundle, so the list
+-- has to be complete: TIM (GET_USEC_TIM/GET_TIME/CNV_TIME_STR), BYNAM (GET_VAR),
+-- MULTI (GET_TSK_INFO), STRNG. Verified by ktrans V9.40-1, the same core version
+-- as the target controller.
+%ENVIRONMENT TIM
+%ENVIRONMENT BYNAM
+%ENVIRONMENT MULTI
+%ENVIRONMENT STRNG
+%ENVIRONMENT REGOPE
+
+CONST
+    LOGFILE  = 'RD:SHWLOG.DT'
+    -- RD: holds ~133 KB. At roughly 110 bytes a record, 800 records is ~88 KB,
+    -- which leaves headroom. The program stops logging at the cap rather than
+    -- filling the RAM disk and failing every write from then on.
+    MAXREC   = 800
+
+VAR
+    -- Sample period, ms. 8 = one ITP, the fastest useful rate. Editable from
+    -- DATA -> KAREL Vars so the probe can be slowed without recompiling.
+    cfg_ms      : INTEGER
+    -- Task to watch for the live comparison. 0 = whatever $SHELL_WRK.$TASK_NUM
+    -- currently names, which is the interesting default; set it explicitly to
+    -- pin the probe to one task regardless of what the shell claims.
+    cfg_task    : INTEGER
+    -- Ground-truth registers written by TESTLOOP.TP: R[cfg_rline] holds the
+    -- line number that just executed, R[cfg_rloop] the loop count. The
+    -- interpreter writes them, so they are the only source that cannot lag.
+    -- 0 disables (then gt_line reads -1 and the column is inert).
+    cfg_rline   : INTEGER
+    cfg_rloop   : INTEGER
+
+    logf        : FILE
+    nrec        : INTEGER
+    capped      : BOOLEAN
+    tabs        : STRING[1]
+
+    -- $SHELL_WRK, this sample
+    sh_rout     : STRING[37]
+    sh_line     : INTEGER
+    sh_task     : INTEGER
+    sh_man      : BOOLEAN
+    sh_busy     : BOOLEAN
+    -- $SHELL_WRK, previous sample
+    ph_rout     : STRING[37]
+    ph_line     : INTEGER
+    ph_task     : INTEGER
+    ph_man      : BOOLEAN
+    ph_busy     : BOOLEAN
+
+    -- live task position, this sample
+    tk_rout     : STRING[37]
+    tk_line     : INTEGER
+    tk_stat     : INTEGER
+    tk_no       : INTEGER
+    -- live task position, previous sample
+    pk_rout     : STRING[37]
+    pk_line     : INTEGER
+    pk_stat     : INTEGER
+
+    -- context: mode and step flag, so a change can be read against what the
+    -- operator was doing at the time
+    md_mode     : INTEGER
+    md_step     : INTEGER
+
+    -- ground truth, and its previous sample
+    gt_line     : INTEGER
+    gt_loop     : INTEGER
+    pg_line     : INTEGER
+    pg_loop     : INTEGER
+
+    have_prev   : BOOLEAN
+
+    -- Loop instrumentation. Records are only written on CHANGE, so the record
+    -- interval says nothing about the sample rate on its own -- 150 ms between
+    -- records is either a 150 ms loop or a fast loop watching a slow variable.
+    -- niter counts every iteration; dn (iterations since the last record) tells
+    -- them apart: dn ~1 means the loop is the bottleneck, dn ~15 means the loop
+    -- is fine and $CURR_LINE is updating in batches.
+    niter       : INTEGER
+    last_iter   : INTEGER
+    lp_last     : INTEGER      -- usec at top of previous iteration
+    lp_min      : INTEGER
+    lp_max      : INTEGER
+    lp_dt       : INTEGER
+
+--------------------------------------------------------------------------------
+-- helpers
+--------------------------------------------------------------------------------
+
+ROUTINE i2s(v : INTEGER) : STRING
+    -- CNV_INT_STR always emits at least one leading blank, so the strip is
+    -- required, not cosmetic.
+    VAR
+        raw, out : STRING[12]
+        i : INTEGER
+        c : STRING[1]
+    BEGIN
+        out = ''
+        CNV_INT_STR(v, 1, 10, raw)
+        IF UNINIT(raw) THEN
+            RETURN('0')
+        ENDIF
+        FOR i = 1 TO STR_LEN(raw) DO
+            c = SUB_STR(raw, i, 1)
+            IF c <> ' ' THEN
+                out = out + c
+            ENDIF
+        ENDFOR
+        IF STR_LEN(out) = 0 THEN
+            RETURN('0')
+        ENDIF
+        RETURN(out)
+    END i2s
+
+ROUTINE b2s(b : BOOLEAN) : STRING
+    BEGIN
+        IF UNINIT(b) THEN
+            RETURN('?')
+        ENDIF
+        IF b THEN
+            RETURN('1')
+        ENDIF
+        RETURN('0')
+    END b2s
+
+ROUTINE clean(s : STRING) : STRING
+    -- A tab or control character in a field would break the columns.
+    VAR
+        out : STRING[40]
+        i, n : INTEGER
+        c : STRING[1]
+    BEGIN
+        out = ''
+        IF UNINIT(s) THEN
+            RETURN('-')
+        ENDIF
+        n = STR_LEN(s)
+        IF n > 38 THEN
+            n = 38
+        ENDIF
+        FOR i = 1 TO n DO
+            c = SUB_STR(s, i, 1)
+            IF ORD(c, 1) < 32 THEN
+                c = ' '
+            ENDIF
+            out = out + c
+        ENDFOR
+        IF STR_LEN(out) = 0 THEN
+            RETURN('-')
+        ENDIF
+        RETURN(out)
+    END clean
+
+ROUTINE gv_int(nm : STRING) : INTEGER
+    -- -1 distinguishes "could not read" from any real value here.
+    VAR
+        entry, v, st : INTEGER
+    BEGIN
+        v = 0
+        GET_VAR(entry, '*SYSTEM*', nm, v, st)
+        IF (st <> 0) OR UNINIT(v) THEN
+            RETURN(-1)
+        ENDIF
+        RETURN(v)
+    END gv_int
+
+ROUTINE gv_bool(nm : STRING) : BOOLEAN
+    VAR
+        entry, st : INTEGER
+        b : BOOLEAN
+    BEGIN
+        b = FALSE
+        GET_VAR(entry, '*SYSTEM*', nm, b, st)
+        IF st <> 0 THEN
+            RETURN(FALSE)
+        ENDIF
+        IF UNINIT(b) THEN
+            RETURN(FALSE)
+        ENDIF
+        RETURN(b)
+    END gv_bool
+
+ROUTINE greg(rno : INTEGER) : INTEGER
+    -- A register may hold an INTEGER or a REAL; real_flag says which.
+    VAR
+        rflag : BOOLEAN
+        iv, st : INTEGER
+        rv : REAL
+    BEGIN
+        IF rno <= 0 THEN
+            RETURN(-1)
+        ENDIF
+        iv = 0
+        rv = 0
+        GET_REG(rno, rflag, iv, rv, st)
+        IF st <> 0 THEN
+            RETURN(-1)
+        ENDIF
+        IF UNINIT(rflag) THEN
+            RETURN(iv)
+        ENDIF
+        IF rflag THEN
+            RETURN(TRUNC(rv))
+        ENDIF
+        RETURN(iv)
+    END greg
+
+ROUTINE gv_str(nm : STRING) : STRING
+    VAR
+        entry, st : INTEGER
+        s : STRING[37]
+    BEGIN
+        s = ''
+        GET_VAR(entry, '*SYSTEM*', nm, s, st)
+        IF (st <> 0) OR UNINIT(s) THEN
+            RETURN('')
+        ENDIF
+        RETURN(s)
+    END gv_str
+
+--------------------------------------------------------------------------------
+-- sampling
+--------------------------------------------------------------------------------
+
+ROUTINE read_shell
+    BEGIN
+        sh_rout = gv_str('$SHELL_WRK.$ROUT_NAME')
+        sh_line = gv_int('$SHELL_WRK.$CURR_LINE')
+        sh_task = gv_int('$SHELL_WRK.$TASK_NUM')
+        sh_man  = gv_bool('$SHELL_WRK.$BY_MANUAL')
+        sh_busy = gv_bool('$SHELL_WRK.$WRK_BUSY')
+    END read_shell
+
+ROUTINE read_task
+    -- The live position of the task being compared against. Reads by task
+    -- NUMBER, so task_name is left blank and comes back as an output -- the
+    -- manual's rule: "task_name is used as input only if task_no is
+    -- uninitialized or set to 0".
+    VAR
+        nm : STRING[37]
+        vi, st, probe : INTEGER
+        vs : STRING[37]
+    BEGIN
+        tk_no = cfg_task
+        IF tk_no <= 0 THEN
+            tk_no = sh_task          -- follow whatever the shell claims
+        ENDIF
+        tk_rout = ''
+        tk_line = -1
+        tk_stat = -1
+
+        IF tk_no > 0 THEN
+            nm = ''
+            vs = ''
+            vi = 0
+            GET_TSK_INFO(nm, tk_no, TSK_ROUTNAME, vi, vs, st)
+            IF st = 0 THEN
+                tk_rout = vs
+            ENDIF
+        ENDIF
+
+        -- If the shell's task number does not resolve to a live task, fall back
+        -- to the first task that does. This matters: the whole hypothesis under
+        -- test is that $TASK_NUM may be stale, and comparing against a dead task
+        -- would show tk_line frozen too -- making a latched $SHELL_WRK look like
+        -- a correctly-tracking one against an idle robot. The comparison has to
+        -- be against something demonstrably executing.
+        IF (cfg_task <= 0) AND (STR_LEN(tk_rout) = 0) THEN
+            FOR probe = 1 TO 12 DO
+                IF STR_LEN(tk_rout) = 0 THEN
+                    nm = ''
+                    vs = ''
+                    vi = 0
+                    -- Identify by PROGRAM name, not routine name. Run 1 caught
+                    -- this: the guard compared TSK_ROUTNAME, which was
+                    -- 'READ_TASK' -- a routine inside this very program -- so the
+                    -- probe adopted its own task and logged itself at INIT.
+                    GET_TSK_INFO(nm, probe, TSK_PROGNAME, vi, vs, st)
+                    IF (st = 0) AND (NOT UNINIT(vs)) THEN
+                        IF (STR_LEN(vs) > 0) AND (vs <> 'SHWTEST') THEN
+                            tk_no = probe
+                            nm = ''
+                            vs = ''
+                            vi = 0
+                            GET_TSK_INFO(nm, probe, TSK_ROUTNAME, vi, vs, st)
+                            IF (st = 0) AND (NOT UNINIT(vs)) THEN
+                                tk_rout = vs
+                            ENDIF
+                        ENDIF
+                    ENDIF
+                ENDIF
+            ENDFOR
+        ENDIF
+
+        IF tk_no <= 0 THEN
+            RETURN
+        ENDIF
+
+        nm = ''
+        vs = ''
+        vi = 0
+        GET_TSK_INFO(nm, tk_no, TSK_LINENUM, vi, vs, st)
+        IF st = 0 THEN
+            tk_line = vi
+        ENDIF
+
+        nm = ''
+        vs = ''
+        vi = 0
+        GET_TSK_INFO(nm, tk_no, TSK_STATUS, vi, vs, st)
+        IF st = 0 THEN
+            tk_stat = vi
+        ENDIF
+    END read_task
+
+ROUTINE read_context
+    BEGIN
+        md_mode = gv_int('$MSKKEY')
+        -- $SSR.$SINGLESTEP is a BYTE, not a BOOLEAN -- reading it into a
+        -- BOOLEAN is a type mismatch GET_VAR reports as an error, which would
+        -- silently read as "not stepping" forever.
+        md_step = gv_int('$SSR.$SINGLESTEP')
+        gt_line = greg(cfg_rline)
+        gt_loop = greg(cfg_rloop)
+    END read_context
+
+ROUTINE shell_changed : BOOLEAN
+    BEGIN
+        IF sh_rout <> ph_rout THEN
+            RETURN(TRUE)
+        ENDIF
+        IF sh_line <> ph_line THEN
+            RETURN(TRUE)
+        ENDIF
+        IF sh_task <> ph_task THEN
+            RETURN(TRUE)
+        ENDIF
+        IF sh_man <> ph_man THEN
+            RETURN(TRUE)
+        ENDIF
+        IF sh_busy <> ph_busy THEN
+            RETURN(TRUE)
+        ENDIF
+        RETURN(FALSE)
+    END shell_changed
+
+ROUTINE task_changed : BOOLEAN
+    BEGIN
+        IF tk_rout <> pk_rout THEN
+            RETURN(TRUE)
+        ENDIF
+        IF tk_line <> pk_line THEN
+            RETURN(TRUE)
+        ENDIF
+        IF tk_stat <> pk_stat THEN
+            RETURN(TRUE)
+        ENDIF
+        RETURN(FALSE)
+    END task_changed
+
+ROUTINE gt_changed : BOOLEAN
+    -- Deliberately does NOT test gt_loop. Once the program outruns the sampler
+    -- the loop counter changes on every pass, so triggering on it means a file
+    -- write every pass -- run 4 measured the probe loop degrading from 4 ms to
+    -- 27 ms that way. gt_loop stays a logged column, never a trigger.
+    BEGIN
+        IF gt_line <> pg_line THEN
+            RETURN(TRUE)
+        ENDIF
+        RETURN(FALSE)
+    END gt_changed
+
+ROUTINE latch
+    BEGIN
+        ph_rout = sh_rout
+        ph_line = sh_line
+        ph_task = sh_task
+        ph_man  = sh_man
+        ph_busy = sh_busy
+        pk_rout = tk_rout
+        pk_line = tk_line
+        pk_stat = tk_stat
+        pg_line = gt_line
+        pg_loop = gt_loop
+        have_prev = TRUE
+    END latch
+
+--------------------------------------------------------------------------------
+-- logging
+--------------------------------------------------------------------------------
+
+ROUTINE log_open_new : BOOLEAN
+    -- 'RW' truncates, so each run starts a clean file rather than appending to
+    -- the last test's data.
+    BEGIN
+        CLR_IO_STAT(logf)
+        OPEN FILE logf ('RW', LOGFILE)
+        IF IO_STATUS(logf) <> 0 THEN
+            CLR_IO_STAT(logf)
+            RETURN(FALSE)
+        ENDIF
+        WRITE logf ('usec', tabs, 'dn', tabs, 'lp_min', tabs, 'lp_max', tabs,
+                    'wall', tabs, 'tag', tabs,
+                    'gt_line', tabs, 'gt_loop', tabs,
+                    'sh_rout', tabs, 'sh_line', tabs, 'sh_task', tabs,
+                    'sh_man', tabs, 'sh_busy', tabs,
+                    'tk_no', tabs, 'tk_rout', tabs, 'tk_line', tabs,
+                    'tk_stat', tabs, 'mode', tabs, 'step', CR)
+        CLOSE FILE logf
+        RETURN(TRUE)
+    END log_open_new
+
+ROUTINE log_rec(tag : STRING)
+    -- Open, append, close per record. Changes are rare by definition, so the
+    -- cost is irrelevant, and it means the file is complete on disk at all
+    -- times -- readable mid-test over KCL without stopping the program.
+    VAR
+        wall : STRING[24]
+        t : INTEGER
+    BEGIN
+        IF capped THEN
+            RETURN
+        ENDIF
+        IF nrec >= MAXREC THEN
+            capped = TRUE
+            RETURN
+        ENDIF
+
+        wall = ''
+        GET_TIME(t)
+        CNV_TIME_STR(t, wall)
+
+        CLR_IO_STAT(logf)
+        OPEN FILE logf ('AP', LOGFILE)
+        IF IO_STATUS(logf) <> 0 THEN
+            CLR_IO_STAT(logf)
+            RETURN                      -- never let a log failure stop the probe
+        ENDIF
+
+        WRITE logf (i2s(GET_USEC_TIM), tabs,
+                    i2s(niter - last_iter), tabs,
+                    i2s(lp_min), tabs, i2s(lp_max), tabs,
+                    clean(wall), tabs,
+                    tag, tabs,
+                    i2s(gt_line), tabs, i2s(gt_loop), tabs,
+                    clean(sh_rout), tabs, i2s(sh_line), tabs, i2s(sh_task), tabs,
+                    b2s(sh_man), tabs, b2s(sh_busy), tabs,
+                    i2s(tk_no), tabs, clean(tk_rout), tabs, i2s(tk_line), tabs,
+                    i2s(tk_stat), tabs, i2s(md_mode), tabs, i2s(md_step), CR)
+
+        CLOSE FILE logf
+        nrec = nrec + 1
+        -- reset the window so each record's min/max describe the interval since
+        -- the previous record, not since program start
+        last_iter = niter
+        lp_min = 0
+        lp_max = 0
+    END log_rec
+
+--------------------------------------------------------------------------------
+-- main
+--------------------------------------------------------------------------------
+
+BEGIN
+    tabs = CHR(9)
+    IF UNINIT(cfg_ms)   THEN cfg_ms   = 8 ; ENDIF
+    IF UNINIT(cfg_task)  THEN cfg_task  = 0  ; ENDIF
+    IF UNINIT(cfg_rline) THEN cfg_rline = 96 ; ENDIF
+    IF UNINIT(cfg_rloop) THEN cfg_rloop = 95 ; ENDIF
+    IF cfg_ms < 8 THEN cfg_ms = 8 ; ENDIF
+
+    nrec      = 0
+    capped    = FALSE
+    have_prev = FALSE
+    niter     = 0
+    last_iter = 0
+    lp_last   = 0
+    lp_min    = 0
+    lp_max    = 0
+    gt_line   = -1
+    gt_loop   = -1
+    pg_line   = -1
+    pg_loop   = -1
+
+    IF NOT log_open_new THEN
+        -- No file, no test. This is the one case worth aborting for: silently
+        -- sampling into nothing would look like a successful run that saw no
+        -- changes, which is exactly the wrong conclusion to hand someone.
+        -- The message lands on the pendant USER screen.
+        WRITE ('SHWTEST: cannot open ', LOGFILE, CR)
+        WRITE ('Check RD: free space, then rerun.', CR)
+        ABORT
+    ENDIF
+
+    WHILE TRUE DO
+        niter = niter + 1
+        -- Measure the ACTUAL iteration period, including everything the loop
+        -- does. GET_USEC_SUB handles counter wrap; a first-pass or wrapped
+        -- reading is discarded rather than logged as a spike.
+        IF lp_last <> 0 THEN
+            lp_dt = GET_USEC_SUB(GET_USEC_TIM, lp_last)
+            IF (lp_dt > 0) AND (lp_dt < 10000000) THEN
+                IF (lp_min = 0) OR (lp_dt < lp_min) THEN
+                    lp_min = lp_dt
+                ENDIF
+                IF lp_dt > lp_max THEN
+                    lp_max = lp_dt
+                ENDIF
+            ENDIF
+        ENDIF
+        lp_last = GET_USEC_TIM
+
+        read_shell
+        read_task
+        read_context
+
+        IF NOT have_prev THEN
+            log_rec('INIT')             -- baseline, so the first change has a
+            latch                       -- reference point in the file
+        ELSE
+            IF gt_changed AND (NOT shell_changed) AND (NOT task_changed) THEN
+                log_rec('GT')
+                latch
+            ELSE
+            IF shell_changed AND task_changed THEN
+                log_rec('BOTH')
+                latch
+            ELSE
+                IF shell_changed THEN
+                    log_rec('SHELL')
+                    latch
+                ELSE
+                    IF task_changed THEN
+                        log_rec('TASK')
+                        latch
+                    ENDIF
+                ENDIF
+            ENDIF
+            ENDIF
+        ENDIF
+
+        DELAY cfg_ms
+    ENDWHILE
+END shwtest

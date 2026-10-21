@@ -1,0 +1,628 @@
+PROGRAM emtlog
+--------------------------------------------------------------------------------
+-- emtlog -- FANUC robot telemetry to EM Hub, wire EMR v2. LOG task.
+--
+-- The slow half of the robot telemetry. EMTELEM starts it and keeps it
+-- running; it reads files off the controller's MD: device, which the main
+-- task must never do (opening an MD: file makes the controller generate it,
+-- which can take seconds), and sends them on its own connection:
+--
+--   LOGBOOK.LS     every cfg_logmin minutes (default 10). Measured on a
+--                  production robot it holds 7-32 h of records, so 10 minutes
+--                  misses nothing -- and every read adds a "FILE ... is saved"
+--                  record to it, which is why it must NOT be read often.
+--   <PROG>.LS      each TP program's listing, once per connection, and again
+--                  whenever its modify time changes (a new connection may be a
+--                  new hub, or may follow a read cut off when the last one
+--                  dropped, so every listing goes again). The hub reads the
+--                  CALLs out of them to nest the call stack correctly, and
+--                  labels dwells with the instruction on the line
+--                  ("WAIT DI[104:PLC READY]=ON").
+--
+-- Files are sent whole, line by line (B, L..., E records); the hub works out
+-- what is new. A read that fails half way is simply discarded by the hub.
+--
+-- Configuration is read from EMTELEM's variables, so a robot is set up once.
+--------------------------------------------------------------------------------
+%COMMENT = 'EM Hub telemetry logs'
+%NOLOCKGROUP
+%NOBUSYLAMP
+%NOPAUSE  = ERROR + COMMAND + TPENABLE
+%NOABORT  = ERROR + COMMAND
+-- Below TP programs (50): a listing read must never compete with the cell.
+%PRIORITY = 80
+%ENVIRONMENT IOSETUP
+%ENVIRONMENT FLBT
+%ENVIRONMENT TIM
+%ENVIRONMENT BYNAM
+%ENVIRONMENT STRNG
+%ENVIRONMENT MULTI
+
+%INCLUDE kliotyps
+
+CONST
+    WIRE_VER    = 2
+    PROG_VER    = '2.1.0'
+    RETRY_MS    = 10000
+    LOOP_MS     = 250
+    TAG_STARTED = 3
+    TAG_TIMEOUT = 15
+    MAXPROG     = 150       -- programs tracked for listings
+    PAGE        = 20        -- PROG_LIST page size
+    SCANTASK    = 16
+    LINEW       = 128
+    TABC        = 9
+
+VAR
+    cfg_logmin  : INTEGER      -- LOGBOOK read period, minutes (>= 5)
+    cfg_progmin : INTEGER      -- program change check period, minutes
+    cfg_lists   : INTEGER      -- 1 = send program listings
+
+    -- copied from EMTELEM each pass
+    c_line, c_station, c_robot : STRING[32]
+    c_host      : STRING[20]
+    c_port      : INTEGER
+    c_tag       : INTEGER
+    c_fstop     : INTEGER
+    c_stop      : BOOLEAN      -- EMTELEM's cfg_stop: the remote stop
+    c_myname    : STRING[12]
+    c_clock     : STRING[32]
+    c_tickus    : INTEGER
+
+    sock        : FILE
+    rfile       : FILE
+    tag         : STRING[4]
+    connected   : BOOLEAN
+    told_tag    : BOOLEAN
+    seqno       : INTEGER
+    batch       : INTEGER
+    next_try    : INTEGER
+    s_tick      : INTEGER
+    last_log    : INTEGER
+    last_scan   : INTEGER
+    log_first   : BOOLEAN      -- the first LOGBOOK read is due 1 min in
+    scan_first  : BOOLEAN      -- the first program scan is due at once
+
+    -- Programs whose listing has been sent, with the modify time it had. These
+    -- PERSIST in EMTLOG.VR: after a restart only changed programs are re-read.
+    pg_n        : INTEGER
+    pg_name     : ARRAY[MAXPROG] OF STRING[36]
+    pg_mdfy     : ARRAY[MAXPROG] OF INTEGER
+    pg_sent     : ARRAY[MAXPROG] OF BOOLEAN
+
+    tabs        : STRING[1]
+
+ROUTINE i2s(v : INTEGER) : STRING
+    VAR
+        raw : STRING[12]
+        out : STRING[12]
+        i   : INTEGER
+        c   : STRING[1]
+    BEGIN
+        out = ''
+        CNV_INT_STR(v, 1, 10, raw)
+        IF UNINIT(raw) THEN
+            RETURN('0')
+        ENDIF
+        FOR i = 1 TO STR_LEN(raw) DO
+            c = SUB_STR(raw, i, 1)
+            IF c <> ' ' THEN
+                out = out + c
+            ENDIF
+        ENDFOR
+        IF STR_LEN(out) = 0 THEN
+            RETURN('0')
+        ENDIF
+        RETURN(out)
+    END i2s
+
+ROUTINE clean(s : STRING; maxlen : INTEGER) : STRING
+    VAR
+        out  : STRING[127]
+        i, n : INTEGER
+        c    : STRING[1]
+    BEGIN
+        out = ''
+        IF UNINIT(s) THEN
+            RETURN('')
+        ENDIF
+        n = STR_LEN(s)
+        IF n > maxlen THEN
+            n = maxlen
+        ENDIF
+        IF n > 127 THEN
+            n = 127
+        ENDIF
+        FOR i = 1 TO n DO
+            c = SUB_STR(s, i, 1)
+            IF ORD(c, 1) < 32 THEN
+                c = ' '
+            ENDIF
+            out = out + c
+        ENDFOR
+        RETURN(out)
+    END clean
+
+ROUTINE gv_int(prog : STRING; nm : STRING) : INTEGER
+    VAR
+        entry, v, st : INTEGER
+    BEGIN
+        v = 0
+        GET_VAR(entry, prog, nm, v, st)
+        IF (st <> 0) OR UNINIT(v) THEN
+            RETURN(-1)
+        ENDIF
+        RETURN(v)
+    END gv_int
+
+ROUTINE gv_bool(prog : STRING; nm : STRING) : BOOLEAN
+    VAR
+        entry, st : INTEGER
+        v : BOOLEAN
+    BEGIN
+        v = FALSE
+        GET_VAR(entry, prog, nm, v, st)
+        IF (st <> 0) OR UNINIT(v) THEN
+            RETURN(FALSE)
+        ENDIF
+        RETURN(v)
+    END gv_bool
+
+ROUTINE gv_str(prog : STRING; nm : STRING) : STRING
+    VAR
+        entry, st : INTEGER
+        v : STRING[36]
+    BEGIN
+        v = ''
+        GET_VAR(entry, prog, nm, v, st)
+        IF st <> 0 THEN
+            RETURN('')
+        ENDIF
+        IF UNINIT(v) THEN
+            RETURN('')
+        ENDIF
+        RETURN(v)
+    END gv_str
+
+ROUTINE ms_ticks(ms : INTEGER) : INTEGER
+    BEGIN
+        IF c_tickus <= 0 THEN
+            RETURN(ms)
+        ENDIF
+        RETURN((ms * 1000) DIV c_tickus)
+    END ms_ticks
+
+ROUTINE read_cfg : BOOLEAN
+    -- EMTELEM holds the configuration (and has already resolved any register
+    -- bindings into it). TRUE when the destination or identity changed.
+    VAR
+        nl, ns, nr : STRING[32]
+        nh : STRING[20]
+        np : INTEGER
+        moved : BOOLEAN
+    BEGIN
+        nl = gv_str('EMTELEM', 'cfg_line')
+        ns = gv_str('EMTELEM', 'cfg_station')
+        nr = gv_str('EMTELEM', 'cfg_robot')
+        nh = gv_str('EMTELEM', 'cfg_host')
+        np = gv_int('EMTELEM', 'cfg_port')
+        moved = (nl <> c_line) OR (ns <> c_station) OR (nr <> c_robot)
+        moved = moved OR (nh <> c_host) OR (np <> c_port)
+        c_line    = nl
+        c_station = ns
+        c_robot   = nr
+        c_host    = nh
+        c_port    = np
+        c_tag     = gv_int('EMTELEM', 'cfg_logtag')
+        c_fstop   = gv_int('EMTELEM', 'cfg_f_stop')
+        c_stop    = gv_bool('EMTELEM', 'cfg_stop')
+        c_myname  = gv_str('EMTELEM', 'cfg_logname')
+        c_clock   = gv_str('EMTELEM', 'sv_clock')
+        c_tickus  = gv_int('EMTELEM', 'cfg_tickus')
+        IF STR_LEN(c_clock) = 0 THEN
+            c_clock = '$FAST_CLOCK'
+        ENDIF
+        IF c_tickus < 100 THEN
+            c_tickus = 2000
+        ENDIF
+        RETURN(moved)
+    END read_cfg
+
+ROUTINE tick_now : INTEGER
+    VAR
+        v : INTEGER
+    BEGIN
+        v = gv_int('*SYSTEM*', c_clock)
+        IF v < 0 THEN
+            RETURN(0)
+        ENDIF
+        RETURN(v)
+    END tick_now
+
+ROUTINE stop_req : BOOLEAN
+    VAR
+        v, st : INTEGER
+    BEGIN
+        IF c_stop THEN
+            RETURN(TRUE)
+        ENDIF
+        IF c_fstop <= 0 THEN
+            RETURN(FALSE)
+        ENDIF
+        v = 0
+        GET_PORT_VAL(io_flag, c_fstop, v, st)
+        IF st <> 0 THEN
+            RETURN(FALSE)
+        ENDIF
+        RETURN(v <> 0)
+    END stop_req
+
+--------------------------------------------------------------------------------
+-- socket (same gate and settings as EMTELEM, on the log task's own tag)
+--------------------------------------------------------------------------------
+
+ROUTINE sock_close
+    VAR
+        st : INTEGER
+    BEGIN
+        IF connected THEN
+            CLOSE FILE sock
+        ENDIF
+        IF NOT UNINIT(tag) THEN
+            IF tag <> '' THEN
+                MSG_DISCO(tag, st)
+            ENDIF
+        ENDIF
+        connected = FALSE
+    END sock_close
+
+ROUTINE wr_done
+    BEGIN
+        IF IO_STATUS(sock) <> 0 THEN
+            CLR_IO_STAT(sock)
+            sock_close
+            next_try = s_tick + ms_ticks(RETRY_MS)
+        ENDIF
+    END wr_done
+
+ROUTINE sock_open : BOOLEAN
+    VAR
+        st, i : INTEGER
+        e_rem, e_port, e_udp, e_prot, e_tmo : INTEGER
+        env   : STRING[24]
+        host  : STRING[20]
+        tg    : STRING[4]
+        udp   : BOOLEAN
+        proto : STRING[4]
+        tmo   : INTEGER
+    BEGIN
+        IF (c_tag < 1) OR (c_tag > 8) OR (STR_LEN(c_line) = 0) THEN
+            RETURN(FALSE)
+        ENDIF
+        tag = 'C' + i2s(c_tag) + ':'
+        env = '$HOSTC_CFG[' + i2s(c_tag) + ']'
+        host = c_host
+        SET_VAR(e_rem, '*SYSTEM*', env + '.$REMOTE', host, st)
+        SET_VAR(e_port, '*SYSTEM*', env + '.$SERVER_PORT', c_port, st)
+        udp = FALSE
+        SET_VAR(e_udp, '*SYSTEM*', env + '.$USE_UDP', udp, st)
+        IF gv_int('*SYSTEM*', env + '.$STATE') <> TAG_STARTED THEN
+            proto = 'SM'
+            SET_VAR(e_prot, '*SYSTEM*', env + '.$PROTOCOL', proto, st)
+            tmo = TAG_TIMEOUT
+            SET_VAR(e_tmo, '*SYSTEM*', env + '.$TIMEOUT', tmo, st)
+            -- the startup state ($OPER) is the installer's to set
+            IF NOT told_tag THEN
+                told_tag = TRUE
+                WRITE ('EMTLOG: client ', tag, ' not started', CR)
+            ENDIF
+            RETURN(FALSE)
+        ENDIF
+        told_tag = FALSE
+        MSG_DISCO(tag, st)
+        MSG_CONNECT(tag, st)
+        IF st <> 0 THEN
+            RETURN(FALSE)
+        ENDIF
+        CLR_IO_STAT(sock)
+        tg = tag
+        OPEN FILE sock ('RW', tg)
+        IF IO_STATUS(sock) <> 0 THEN
+            MSG_DISCO(tag, st)
+            RETURN(FALSE)
+        ENDIF
+        connected = TRUE
+        FOR i = 1 TO pg_n DO
+            pg_sent[i] = FALSE
+        ENDFOR
+        seqno = 1
+        WRITE sock ('EMR', tabs, i2s(WIRE_VER), tabs, 'H', tabs, i2s(seqno),
+                    tabs, i2s(s_tick),
+                    tabs, clean(c_line, 32), tabs, clean(c_station, 32),
+                    tabs, clean(c_robot, 32), tabs, 'log', tabs, PROG_VER,
+                    tabs, '', tabs, '', tabs, '', tabs, ';', CR)
+        wr_done
+        RETURN(connected)
+    END sock_open
+
+--------------------------------------------------------------------------------
+-- file reads
+--------------------------------------------------------------------------------
+
+ROUTINE send_file(fname : STRING; shown : STRING) : BOOLEAN
+    -- Read an MD: file and send it whole: B, one L per line, E. FALSE when the
+    -- file could not be opened. A socket failure part way is reported in the E
+    -- record's status (or not at all), and the hub discards the read.
+    --
+    -- A BARE STRING read takes the whole line (the manual's rule for STRING
+    -- items); do not add a format specifier.
+    VAR
+        ln : STRING[LINEW]
+        n, st : INTEGER
+    BEGIN
+        SET_FILE_ATR(rfile, ATR_IA)
+        CLR_IO_STAT(rfile)
+        OPEN FILE rfile ('RO', fname)
+        IF IO_STATUS(rfile) <> 0 THEN
+            CLR_IO_STAT(rfile)
+            RETURN(FALSE)
+        ENDIF
+        batch = batch + 1
+        seqno = seqno + 1
+        WRITE sock ('EMR', tabs, i2s(WIRE_VER), tabs, 'B', tabs, i2s(seqno),
+                    tabs, i2s(tick_now), tabs, i2s(batch), tabs, shown, tabs, ';', CR)
+        wr_done
+        n  = 0
+        st = 0
+        WHILE connected DO
+            ln = ''
+            READ rfile (ln)
+            st = IO_STATUS(rfile)
+            IF st <> 0 THEN
+                -- end of file (or a read error): either way the read is over
+                CLR_IO_STAT(rfile)
+                CLOSE FILE rfile
+                IF connected THEN
+                    seqno = seqno + 1
+                    -- status 0 tells the hub the file was read to the end; an
+                    -- EOF reads as a non-zero I/O status, so report 0 for it
+                    WRITE sock ('EMR', tabs, i2s(WIRE_VER), tabs, 'E', tabs, i2s(seqno),
+                                tabs, i2s(tick_now), tabs, i2s(batch), tabs, i2s(n),
+                                tabs, '0', tabs, ';', CR)
+                    wr_done
+                ENDIF
+                RETURN(TRUE)
+            ENDIF
+            n = n + 1
+            seqno = seqno + 1
+            WRITE sock ('EMR', tabs, i2s(WIRE_VER), tabs, 'L', tabs, i2s(seqno),
+                        tabs, i2s(tick_now), tabs, i2s(batch), tabs, i2s(n),
+                        tabs, clean(ln, 127), tabs, ';', CR)
+            wr_done
+        ENDWHILE
+        CLOSE FILE rfile
+        RETURN(TRUE)
+    END send_file
+
+--------------------------------------------------------------------------------
+-- programs
+--------------------------------------------------------------------------------
+
+ROUTINE pg_find(nm : STRING) : INTEGER
+    VAR i : INTEGER
+    BEGIN
+        FOR i = 1 TO pg_n DO
+            IF pg_name[i] = nm THEN
+                RETURN(i)
+            ENDIF
+        ENDFOR
+        RETURN(0)
+    END pg_find
+
+ROUTINE pg_add(nm : STRING)
+    BEGIN
+        IF (STR_LEN(nm) = 0) OR (pg_find(nm) > 0) OR (pg_n >= MAXPROG) THEN
+            RETURN
+        ENDIF
+        -- backup scratch copies are not programs anyone runs
+        IF SUB_STR(nm, 1, 1) = '-' THEN
+            RETURN
+        ENDIF
+        pg_n = pg_n + 1
+        pg_name[pg_n] = nm
+        pg_mdfy[pg_n] = 0
+        pg_sent[pg_n] = FALSE
+    END pg_add
+
+ROUTINE list_prgs
+    -- Every TP program on the controller. Paged: PROG_LIST returns PAGE names
+    -- per call, n_skip says how many to skip.
+    VAR
+        names : ARRAY[PAGE] OF STRING[36]
+        n, skip, st, idx, i : INTEGER
+    BEGIN
+        skip = 0
+        idx  = 0
+        REPEAT
+            n = 0
+            PROG_LIST('*', 2, skip, 1, names, n, st, idx)
+            FOR i = 1 TO n DO
+                pg_add(names[i])
+            ENDFOR
+            skip = skip + n
+        UNTIL (st <> 0) OR (n < PAGE) OR (pg_n >= MAXPROG)
+    END list_prgs
+
+ROUTINE watch_tasks
+    -- Also learn programs from what is running: the task (bottom of a stack)
+    -- and its current routine. Covers a controller where PROG_LIST lists
+    -- nothing useful, and picks up a program the moment it first runs.
+    VAR
+        tno, st, ptype, vi : INTEGER
+        nm, vs : STRING[36]
+    BEGIN
+        FOR tno = 1 TO SCANTASK DO
+            nm = ''
+            vi = 0
+            vs = ''
+            GET_TSK_INFO(nm, tno, TSK_PROGTYPE, ptype, vs, st)
+            IF st = 0 THEN
+                IF ptype = PG_MNEMONIC THEN
+                    IF (STR_LEN(nm) > 0) AND (nm <> 'EMTELEM') AND (nm <> c_myname) THEN
+                        pg_add(nm)
+                    ENDIF
+                    nm = ''
+                    GET_TSK_INFO(nm, tno, TSK_ROUTNAME, vi, vs, st)
+                    IF st = 0 THEN
+                        pg_add(vs)
+                    ENDIF
+                ENDIF
+            ENDIF
+        ENDFOR
+    END watch_tasks
+
+ROUTINE mdfy_of(nm : STRING) : INTEGER
+    VAR
+        iv, st : INTEGER
+        sv : STRING[36]
+    BEGIN
+        iv = 0
+        sv = ''
+        GET_ATTR_PRG(nm, AT_MDFY_TIME, iv, sv, st)
+        IF (st <> 0) OR UNINIT(iv) THEN
+            RETURN(0)
+        ENDIF
+        RETURN(iv)
+    END mdfy_of
+
+ROUTINE recheck_prgs
+    -- A program whose modify time moved is re-read: its line numbers, and
+    -- possibly its CALLs, changed.
+    VAR
+        i, m : INTEGER
+    BEGIN
+        FOR i = 1 TO pg_n DO
+            IF pg_sent[i] THEN
+                m = mdfy_of(pg_name[i])
+                IF (m <> 0) AND (m <> pg_mdfy[i]) THEN
+                    pg_sent[i] = FALSE
+                ENDIF
+            ENDIF
+        ENDFOR
+    END recheck_prgs
+
+ROUTINE send_lst1 : BOOLEAN
+    -- One listing per pass, so a robot with a hundred programs never spends a
+    -- long stretch reading. TRUE when one was sent.
+    VAR
+        i : INTEGER
+    BEGIN
+        FOR i = 1 TO pg_n DO
+            IF NOT pg_sent[i] THEN
+                pg_sent[i] = TRUE     -- even if unreadable: retried on change
+                pg_mdfy[i] = mdfy_of(pg_name[i])
+                IF send_file('MD:' + pg_name[i] + '.LS', pg_name[i] + '.LS') THEN
+                    RETURN(TRUE)
+                ENDIF
+            ENDIF
+        ENDFOR
+        RETURN(FALSE)
+    END send_lst1
+
+ROUTINE log_due : BOOLEAN
+    -- Is a LOGBOOK read due? The first one minute after start, then every
+    -- cfg_logmin minutes, each measured with the tick period in use now.
+    BEGIN
+        IF log_first THEN
+            RETURN((s_tick - last_log) >= ms_ticks(60000))
+        ENDIF
+        RETURN((s_tick - last_log) >= ms_ticks(cfg_logmin * 60000))
+    END log_due
+
+--------------------------------------------------------------------------------
+-- main
+--------------------------------------------------------------------------------
+
+BEGIN
+    IF UNINIT(cfg_logmin)  THEN cfg_logmin  = 10 ; ENDIF
+    IF UNINIT(cfg_progmin) THEN cfg_progmin = 10 ; ENDIF
+    IF UNINIT(cfg_lists)   THEN cfg_lists   = 1  ; ENDIF
+    IF cfg_logmin < 5 THEN cfg_logmin = 5 ; ENDIF
+    IF UNINIT(pg_n) THEN pg_n = 0 ; ENDIF
+    IF (pg_n < 0) OR (pg_n > MAXPROG) THEN pg_n = 0 ; ENDIF
+
+    tabs      = CHR(TABC)
+    tag       = ''
+    connected = FALSE
+    told_tag  = FALSE
+    seqno     = 0
+    batch     = 0
+    next_try  = 0
+    c_line    = ''
+    c_station = ''
+    c_robot   = ''
+    c_host    = ''
+    c_port    = 0
+    c_clock   = '$FAST_CLOCK'
+    c_tickus  = 2000
+    IF read_cfg THEN
+        next_try = 0
+    ENDIF
+    s_tick    = tick_now
+    -- First LOGBOOK read one minute after start, not at once: a controller
+    -- starting up has better things to do. The first ones are flagged, not
+    -- back-dated: a tick count back-dated with the period at start was tested
+    -- against the period EMTELEM measures later, which on RoboGuide (1.2 ms,
+    -- not 2) pushed the first program scan out by minutes.
+    last_log   = s_tick
+    log_first  = TRUE
+    last_scan  = s_tick
+    scan_first = TRUE
+
+    WHILE TRUE DO
+        s_tick = tick_now
+        IF read_cfg THEN
+            sock_close                -- identity or hub moved: new hello
+            next_try = 0
+        ENDIF
+        IF stop_req THEN
+            sock_close
+            ABORT
+        ENDIF
+
+        IF cfg_lists = 1 THEN
+            watch_tasks
+        ENDIF
+
+        IF NOT connected THEN
+            IF s_tick >= next_try THEN
+                IF NOT sock_open THEN
+                    next_try = s_tick + ms_ticks(RETRY_MS)
+                ENDIF
+            ENDIF
+        ENDIF
+
+        IF connected THEN
+            IF log_due THEN
+                last_log  = s_tick
+                log_first = FALSE
+                IF NOT send_file('MD:LOGBOOK.LS', 'LOGBOOK.LS') THEN
+                    WRITE ('EMTLOG: MD:LOGBOOK.LS not readable', CR)
+                ENDIF
+            ELSE
+                IF cfg_lists = 1 THEN
+                    IF scan_first OR ((s_tick - last_scan) >= ms_ticks(cfg_progmin * 60000)) THEN
+                        scan_first = FALSE
+                        last_scan  = s_tick
+                        list_prgs
+                        recheck_prgs
+                    ENDIF
+                    IF send_lst1 THEN
+                        -- one per pass; the DELAY below spaces them out
+                    ENDIF
+                ENDIF
+            ENDIF
+        ENDIF
+        DELAY LOOP_MS
+    ENDWHILE
+END emtlog

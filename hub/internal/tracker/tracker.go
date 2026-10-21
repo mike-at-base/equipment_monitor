@@ -37,10 +37,6 @@ type Config struct {
 	Station   string
 	EMLabel   string
 	Sequences map[int16]SeqConfig
-
-	// Dispatcher is the robot program whose exit and re-entry bound a task
-	// cycle ("" = robot cycle detection off). See tracker.RobotCycle.
-	Dispatcher string
 }
 
 type EM struct {
@@ -120,20 +116,6 @@ type EM struct {
 	epDownMs       int64
 	epStandbySince time.Time
 	prevApplied    string
-
-	// robot-only: newest drained alarm text and the count of log entries
-	// that were lost before the drain saw them. Kept for the debug view --
-	// alarm history has no table yet (see RobotAlarm).
-	robotAlarm      string
-	robotAlarmDrops int
-
-	// robot task cycles, bounded by the dispatcher program and keyed by FANUC
-	// task number so concurrent tasks cannot collide. See tracker/robot.go.
-	dispatcher      string
-	robotCycleStart map[int16]time.Time
-	robotCycleProg  map[int16]string
-	robotCycleTask  map[int16]int
-	robotCycleDirty map[int16]bool
 }
 
 func New(cfg Config, store model.Store) *EM {
@@ -144,7 +126,6 @@ func New(cfg Config, store model.Store) *EM {
 		cycleWork:  map[int16]*time.Time{},
 		cycleDirty: map[int16]bool{},
 		cycleOpen:  map[int16]bool{},
-		dispatcher: cfg.Dispatcher,
 		modeStart:  map[string]time.Time{},
 		lanes:      map[uint8]wire.LaneState{},
 	}
@@ -222,10 +203,6 @@ func (t *EM) SeqGap(seq uint32) int {
 
 // AdoptTime picks the timestamp to record an event at: the device's own clock
 // when it is plausible, otherwise the collector's receive time.
-//
-// Exported because callers outside Ingest -- robot operator events and task
-// cycles -- must land on the SAME timeline as the rows Ingest writes, and a
-// second copy of this rule would eventually disagree with this one.
 func AdoptTime(deviceTime, recvTime time.Time) time.Time {
 	if deviceTime.IsZero() {
 		return recvTime
@@ -250,8 +227,8 @@ func (t *EM) Ingest(d *wire.Datagram, recvTime time.Time) {
 	// snapshot path record whatever step the EM happened to be in when the
 	// collector started, and the journal record ending that step then reported
 	// it again: a duplicate (and truncated) step event per EM on every collector
-	// restart -- 87 on MOD3. Robot records (version 100+) keep their own rules.
-	if !t.journalSeen && d.Version >= 6 && d.Version < 100 {
+	// restart -- 87 on MOD3.
+	if !t.journalSeen && d.Version >= 6 {
 		t.adoptJournal(d, ts)
 	}
 
@@ -318,10 +295,9 @@ func (t *EM) applyJournal(d *wire.Datagram, batchTs time.Time) {
 		r := &d.Journal[i]
 		seq := int16(r.SeqIndex)
 
-		// WriteIndex 0 is "no counter", not an index: the robot path routes its
-		// execution records through here with 0 on purpose, and the PLC's first
-		// record is 1. Such records get neither gap nor duplicate tracking and
-		// leave the cursor where it is.
+		// WriteIndex 0 is "no counter", not an index: the PLC's first record is
+		// 1. Such records get neither gap nor duplicate tracking and leave the
+		// cursor where it is.
 		if r.WriteIndex != 0 && t.haveJournalCursor {
 			// A record at or behind the cursor, close behind it and no newer
 			// than anything already applied, is one we have seen. The new hazard
@@ -730,11 +706,6 @@ func (t *EM) applyState(state, rtype, reason string, d *wire.Datagram, ts time.T
 		if d.ActiveSequence > 0 && t.cycleOpen[d.ActiveSequence] &&
 			state != model.StateStarved && state != model.StateBlocked {
 			t.cycleDirty[d.ActiveSequence] = true
-		}
-		// Same rule for robot task cycles, which are bounded by the dispatcher
-		// rather than by cycle_start_step and so are tracked separately.
-		if state != model.StateStarved && state != model.StateBlocked {
-			t.MarkRobotCycleDirty()
 		}
 	}
 

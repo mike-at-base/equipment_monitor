@@ -1,0 +1,59 @@
+PROGRAM emstart
+--------------------------------------------------------------------------------
+-- emstart -- starts EM Hub telemetry: EMTELEM, which starts EMTLOG itself.
+--
+-- Three ways to run it, none of which needs the pendant:
+--
+--   * the robot's web server:  http://<robot>/KAREL/EMSTART
+--     The installer uses this: the web KCL refuses RUN, but serves KAREL
+--     programs.
+--   * the power-up program, so telemetry comes back by itself after a power
+--     cycle: $PWR_SEMI (hot start) and $PWR_NORMAL (cold start).
+--   * SELECT + SHIFT-FWD, like any program.
+--
+-- It starts EMTELEM and returns at once, so it never holds up a start-up, and
+-- it does nothing when EMTELEM is already running.
+--------------------------------------------------------------------------------
+%COMMENT = 'Start EM telemetry'
+%NOLOCKGROUP
+%NOBUSYLAMP
+%NOPAUSE  = ERROR + COMMAND + TPENABLE
+%ENVIRONMENT FLBT
+%ENVIRONMENT STRNG
+%ENVIRONMENT MULTI
+
+VAR
+    resp  : FILE
+    st    : INTEGER
+    tno   : INTEGER
+    tstat : INTEGER
+    nm    : STRING[16]
+    vs    : STRING[16]
+    msg   : STRING[64]
+
+BEGIN
+    nm    = 'EMTELEM'
+    tno   = 0
+    tstat = -1
+    vs    = ''
+    GET_TSK_INFO(nm, tno, TSK_STATUS, tstat, vs, st)
+    IF (st = 0) AND ((tstat = PG_RUNNING) OR (tstat = PG_PAUSED) OR (tstat = PG_RUNACCEPT)) THEN
+        msg = 'EMTELEM already running'
+    ELSE
+        RUN_TASK('EMTELEM', 0, FALSE, FALSE, 0, st)
+        IF st = 0 THEN
+            msg = 'EMTELEM started'
+        ELSE
+            CNV_INT_STR(st, 0, 0, vs)
+            msg = 'EMTELEM did not start, status ' + vs
+        ENDIF
+    ENDIF
+
+    -- What the web server sends back is what the program left in
+    -- RD:RESPONSE.HTM. Run any other way, the file is simply never read.
+    OPEN FILE resp ('RW', 'RD:RESPONSE.HTM')
+    IF IO_STATUS(resp) = 0 THEN
+        WRITE resp ('EMSTART: ', msg, CR)
+        CLOSE FILE resp
+    ENDIF
+END emstart

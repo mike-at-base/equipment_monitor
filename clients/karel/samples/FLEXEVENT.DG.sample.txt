@@ -1,0 +1,8 @@
+
+Func       Date      Time    Tick       NavID              Text
+POWR  72 13-JAN-26 10:28:02   41B Power Cycle 
+POWR  72 17-FEB-26 12:04:56   41B Power Cycle 
+POWR  72 17-MAR-26 15:14:00   41B Power Cycle 
+POWR  72 05-JUN-26 11:14:08   41B Power Cycle 
+POWR  72 18-AUG-26 14:33:16   41B Power Cycle 
+POWR  72 18-AUG-26 16:02:30   41B Power Cycle 

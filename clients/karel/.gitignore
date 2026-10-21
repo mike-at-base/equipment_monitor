@@ -1,0 +1,5 @@
+# run output and machine-local build settings
+deploy.log
+robot.ini
+build/.work/
+__pycache__/

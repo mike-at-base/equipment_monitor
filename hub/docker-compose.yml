@@ -4,6 +4,7 @@
 #
 #   UI + API : http://<host>:8062
 #   PLC push : <host>:15020/udp   (set the telemetry FB's remoteIp/remotePort here)
+#   Robots   : <host>:15021/tcp   (EMTELEM's hub address registers; robots connect out)
 #
 # Edit ../config.yaml (lines / EMs / telemetry) then `docker compose restart
 # emhub` — emhub re-syncs the hierarchy from the config on every startup.
@@ -48,6 +49,7 @@ services:
       EMHUB_DSN: "postgres://monitor:${DB_PASSWORD:-monitor}@timescaledb:5432/emhub"
       EMHUB_HTTP: ":8062"
       EMHUB_UDP_PORT: "15020"
+      EMHUB_ROBOT_PORT: "15021"
       APP_TIMEZONE: ${APP_TIMEZONE:-America/Chicago}
       # Optional SELECT-only login for external reporting/ETL. No default
       # password — unset means emhub never creates the role.
@@ -60,6 +62,7 @@ services:
     ports:
       - "8062:8062"          # SCADA UI + REST/MCP API (TCP)
       - "15020:15020/udp"    # PLC telemetry ingest (UDP)
+      - "15021:15021"        # robot telemetry ingest (TCP)
     restart: unless-stopped
     logging:
       driver: json-file

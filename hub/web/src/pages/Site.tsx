@@ -1,7 +1,8 @@
 import { useEffect, useState } from "react";
 import { Link } from "react-router-dom";
 import { api, LiveEM, Unconfirmed, STATE_ORDER, stateColor, STATE_LABEL, winLabel } from "../api";
-import { REFRESH_MS, usePolledAsync, useWindow, Loading, ErrorBox } from "../components/ui";
+import { REFRESH_MS, usePolledAsync, useNow, useWindow, Loading, ErrorBox } from "../components/ui";
+import { RobotTile } from "../components/robottile";
 
 // Site overview: one card per line — live state strip + windowed KPIs.
 export default function Site({ live }: { live: LiveEM[] }) {
@@ -18,7 +19,24 @@ export default function Site({ live }: { live: LiveEM[] }) {
             live={live.filter((e) => e.line === l.name)} />
         ))}
       </div>
+      <Robots />
     </>
+  );
+}
+
+// Every robot reporting EMTELEM, wherever it is registered: a robot can sit
+// on a line that has no EMs yet.
+function Robots() {
+  const robots = usePolledAsync(() => api.robots(), [], 3000);
+  const now = useNow();
+  if (!robots.data || robots.data.length === 0) return null;
+  return (
+    <div className="card">
+      <h2>Robots</h2>
+      <div className="grid ems">
+        {robots.data.map((r) => <RobotTile key={r.id} r={r} now={now} where />)}
+      </div>
+    </div>
   );
 }
 

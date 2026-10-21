@@ -76,7 +76,7 @@ func (s *Server) lineSummary(ctx context.Context, l *LineInfo, from, to time.Tim
 	if err != nil {
 		return nil, err
 	}
-	cycles, err := s.cycleStats(ctx, ids, from, to, "")
+	cycles, err := s.cycleStats(ctx, ids, from, to)
 	if err != nil {
 		return nil, err
 	}
@@ -400,9 +400,9 @@ func (s *Server) handleSteps(w http.ResponseWriter, r *http.Request) {
 	// sampling latency. A cycle's own bounds, though, ARE record ends. Selecting
 	// by start therefore mis-handles exactly the two boundary steps: on a real
 	// cycle the first step started 12 ms before the cycle and was dropped
-	// (leaving a 4 s hole where a WAIT belonged), while the dispatcher's wait for
-	// the NEXT task started 337 ms before the cycle ended and was pulled in,
-	// rendering a 15.7 s bar that was not part of the cycle at all.
+	// (leaving a 4 s hole where a WAIT belonged), while the wait for the NEXT
+	// cycle started 337 ms before this one ended and was pulled in, rendering a
+	// 15.7 s bar that was not part of the cycle at all.
 	//
 	// end > from AND end <= to is exact against those bounds: the step that ends
 	// where the cycle opens belongs to the previous cycle, and the step that ends
@@ -570,13 +570,12 @@ func (s *Server) handleCycleDetail(w http.ResponseWriter, r *http.Request) {
 	if _, ok := cycleMetrics[metric]; !ok {
 		metric = "total"
 	}
-	task := strings.TrimSpace(r.URL.Query().Get("task"))
-	spread, err := s.cycleSpread(r.Context(), em.ID, from, to, task)
+	spread, err := s.cycleSpread(r.Context(), em.ID, from, to)
 	if err != nil {
 		httpErr(w, 500, err)
 		return
 	}
-	hist, err := s.cycleHistogram(r.Context(), em.ID, from, to, metric, task)
+	hist, err := s.cycleHistogram(r.Context(), em.ID, from, to, metric)
 	if err != nil {
 		httpErr(w, 500, err)
 		return
@@ -589,13 +588,13 @@ func (s *Server) handleCycleDetail(w http.ResponseWriter, r *http.Request) {
 	if q := r.URL.Query().Get("bucket"); q != "" && q != "auto" {
 		bName, bDur = parseBucket(q)
 	}
-	drift, err := s.cycleDrift(r.Context(), em.ID, from, to, bDur, metric, task)
+	drift, err := s.cycleDrift(r.Context(), em.ID, from, to, bDur, metric)
 	if err != nil {
 		httpErr(w, 500, err)
 		return
 	}
 	writeJSON(w, map[string]any{
-		"from": from, "to": to, "metric": metric, "task": task,
+		"from": from, "to": to, "metric": metric,
 		"spread": spread, "histogram": hist, "bucket": bName, "drift": drift,
 	})
 }
@@ -610,26 +609,17 @@ func (s *Server) handleCycles(w http.ResponseWriter, r *http.Request) {
 		httpErr(w, 400, err)
 		return
 	}
-	task := strings.TrimSpace(r.URL.Query().Get("task"))
-	stats, err := s.cycleStats(r.Context(), []int{em.ID}, from, to, task)
+	stats, err := s.cycleStats(r.Context(), []int{em.ID}, from, to)
 	if err != nil {
 		httpErr(w, 500, err)
 		return
 	}
-	tf, ta := taskFilter(task, 4)
-	// movingMsSQL is a correlated sum of the overlap between this cycle and the
-	// robot's 'moving' mode intervals. That is what makes "how much of the cycle
-	// was motion" answerable without knowing what the program contains -- the
-	// robot reports only whether it is moving, and the intervals are exact, so
-	// clipping them to the cycle window gives real milliseconds rather than a
-	// ratio of samples.
 	rows, err := s.pool.Query(r.Context(), `
 	    SELECT c.start_ts, c.end_ts, c.seq_index, c.work_ms, c.exchange_ms,
-	           c.total_ms, c.interrupted, c.task_prog, c.task_no,
-	           `+movingMsSQL+`
-	    FROM cycle c WHERE c.em_id=$1 AND c.start_ts >= $2 AND c.start_ts < $3`+tf+`
+	           c.total_ms, c.interrupted
+	    FROM cycle c WHERE c.em_id=$1 AND c.start_ts >= $2 AND c.start_ts < $3
 	    ORDER BY c.start_ts DESC LIMIT 2000`,
-		append([]any{em.ID, from, to}, ta...)...)
+		em.ID, from, to)
 	if err != nil {
 		httpErr(w, 500, err)
 		return
@@ -643,16 +633,12 @@ func (s *Server) handleCycles(w http.ResponseWriter, r *http.Request) {
 		ExchangeMs  *int64    `json:"exchange_ms,omitempty"`
 		TotalMs     int64     `json:"total_ms"`
 		Interrupted bool      `json:"interrupted"`
-		TaskProg    string    `json:"task_prog,omitempty"`
-		TaskNo      int       `json:"task_no,omitempty"`
-		MovingMs    *int64    `json:"moving_ms,omitempty"`
 	}
 	out := []cyc{}
 	for rows.Next() {
 		var v cyc
 		if err := rows.Scan(&v.StartTs, &v.EndTs, &v.SeqIndex, &v.WorkMs,
-			&v.ExchangeMs, &v.TotalMs, &v.Interrupted, &v.TaskProg, &v.TaskNo,
-			&v.MovingMs); err != nil {
+			&v.ExchangeMs, &v.TotalMs, &v.Interrupted); err != nil {
 			httpErr(w, 500, err)
 			return
 		}
@@ -662,7 +648,7 @@ func (s *Server) handleCycles(w http.ResponseWriter, r *http.Request) {
 		httpErr(w, 500, err)
 		return
 	}
-	writeJSON(w, map[string]any{"stats": stats, "cycles": out, "task": task})
+	writeJSON(w, map[string]any{"stats": stats, "cycles": out})
 }
 
 // handleThroughput returns cycle counts bucketed by ?bucket=15m|30m|1h
@@ -678,8 +664,7 @@ func (s *Server) handleThroughput(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	name, dur := parseBucket(r.URL.Query().Get("bucket"))
-	buckets, err := s.cycleThroughput(r.Context(), []int{em.ID}, from, to, dur,
-		strings.TrimSpace(r.URL.Query().Get("task")))
+	buckets, err := s.cycleThroughput(r.Context(), []int{em.ID}, from, to, dur)
 	if err != nil {
 		httpErr(w, 500, err)
 		return
@@ -929,15 +914,15 @@ func (s *Server) handleGetConfig(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ctx := r.Context()
-	var displayName, lineName, dispatcher string
+	var displayName, lineName string
 	var confirmed bool
 	var wireVer int
 	err := s.pool.QueryRow(ctx, `
-	    SELECT e.display_name, e.confirmed, e.wire_version, e.dispatcher_prog, l.name
+	    SELECT e.display_name, e.confirmed, e.wire_version, l.name
 	    FROM em e JOIN station st ON st.id = e.station_id
 	             JOIN line l ON l.id = st.line_id
 	    WHERE e.id = $1`,
-		em.ID).Scan(&displayName, &confirmed, &wireVer, &dispatcher, &lineName)
+		em.ID).Scan(&displayName, &confirmed, &wireVer, &lineName)
 	if err != nil {
 		httpErr(w, 500, err)
 		return
@@ -999,8 +984,7 @@ func (s *Server) handleGetConfig(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, map[string]any{
 		"station": em.Station, "em_label": em.Label, "line": lineName,
 		"display_name": displayName, "confirmed": confirmed, "wire_version": wireVer,
-		"dispatcher_prog": dispatcher,
-		"sequences":       seqs, "observed": obs,
+		"sequences": seqs, "observed": obs,
 	})
 }
 
@@ -1015,9 +999,6 @@ func (s *Server) handleSaveConfig(w http.ResponseWriter, r *http.Request) {
 		DisplayName string         `json:"display_name"`
 		Confirmed   bool           `json:"confirmed"`
 		Sequences   []seqConfigDTO `json:"sequences"`
-		// Pointer, not string: a client that does not know about this field
-		// must not blank it by omitting it.
-		DispatcherProg *string `json:"dispatcher_prog"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		httpErr(w, 400, jsonErr("invalid body: "+err.Error()))
@@ -1029,14 +1010,6 @@ func (s *Server) handleSaveConfig(w http.ResponseWriter, r *http.Request) {
 		body.DisplayName, body.Confirmed, em.ID); err != nil {
 		httpErr(w, 500, err)
 		return
-	}
-	if body.DispatcherProg != nil {
-		if _, err := s.pool.Exec(ctx,
-			`UPDATE em SET dispatcher_prog=$1 WHERE id=$2`,
-			strings.TrimSpace(*body.DispatcherProg), em.ID); err != nil {
-			httpErr(w, 500, err)
-			return
-		}
 	}
 	for _, sq := range body.Sequences {
 		if _, err := s.pool.Exec(ctx, `

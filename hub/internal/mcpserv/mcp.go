@@ -313,7 +313,7 @@ type rpcError struct {
 // Handler serves MCP over streamable HTTP by dispatching tool calls into
 // the same mux that serves the REST API (in-process, no network hop).
 func Handler(apiMux *http.ServeMux) http.HandlerFunc {
-	reg := tools()
+	reg := append(tools(), robotTools()...)
 	byName := map[string]tool{}
 	for _, t := range reg {
 		byName[t.Name] = t

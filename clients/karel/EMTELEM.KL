@@ -1,0 +1,1265 @@
+PROGRAM emtelem
+--------------------------------------------------------------------------------
+-- emtelem -- FANUC robot telemetry to EM Hub, wire EMR v2. MAIN task.
+--
+-- One standard program for every robot. It connects OUT to the hub over a
+-- socket-messaging TCP client tag and reports:
+--
+--   S  state      mode, UOP outputs and inputs, safety, override, motion --
+--                 on every change, and at least once a second
+--   T  task       each TP task's current routine, on every change; the hub
+--                 rebuilds the call stack (PNS0001 > PICK_A > HANDSHAKE)
+--   D  dwell      a task holding one line for a second or more (a WAIT on the
+--                 PLC, a stuck handshake), opened at 1 s and closed on change
+--   A  alarm      every alarm-log entry, read with ERR_DATA (the history
+--                 ERRALL.LS is printed from) -- live, with a persistent cursor
+--   C  clock      the RTC pinned to the tick, so the hub can place everything
+--                 on true time
+--
+-- It keeps EMTLOG running beside it: that task reads LOGBOOK.LS and the TP
+-- program listings, which are slow file reads that must not stall this loop.
+--
+-- The hub decodes everything; this program ships raw controller values and
+-- derives nothing it can send instead. See ROBOT_TELEMETRY.md.
+--
+-- Design rules, in priority order:
+--
+--   1. TELEMETRY NEVER BREAKS PRODUCTION. This task never pauses, aborts or
+--      slows the robot: %NOPAUSE / %NOABORT, a failed connect retries on a
+--      backoff, a dead socket degrades to reconnect attempts.
+--   2. Ship facts, not inferences. Stack depth, availability, reasons and every
+--      bit's meaning are decided by the hub, where they can be fixed without
+--      reloading every robot.
+--
+-- Requires: R648 User Socket Messaging (or R632 on newer R-30iB), KAREL load,
+-- and two socket-messaging client tags (see ROBOT_TELEMETRY.md, Installing).
+--------------------------------------------------------------------------------
+%COMMENT = 'EM Hub telemetry v2'
+%NOLOCKGROUP
+%NOBUSYLAMP
+%NOPAUSE  = ERROR + COMMAND + TPENABLE
+-- ERROR + COMMAND: FCTN -> ABORT ALL cannot stop this task, which is what
+-- otherwise kills background monitors on a production line. A self-abort still
+-- works (the stop flag below), and so does a power cycle.
+%NOABORT  = ERROR + COMMAND
+%ENVIRONMENT IOSETUP
+%ENVIRONMENT FLBT
+%ENVIRONMENT TIM
+%ENVIRONMENT ERRS
+%ENVIRONMENT BYNAM
+%ENVIRONMENT STRNG
+%ENVIRONMENT MULTI
+%ENVIRONMENT REGOPE
+
+-- io_uopin / io_uopout come from KLIOTYPS, not from any .ev file.
+%INCLUDE kliotyps
+
+CONST
+    WIRE_VER    = 2
+    PROG_VER    = '2.1.0'
+
+    HB_MS       = 1000      -- state heartbeat
+    RETRY_MS    = 5000      -- reconnect backoff
+    CLOCK_MS    = 60000     -- re-send the RTC anchor at least this often
+    DWELL_MS    = 1000      -- a line held this long is a dwell
+    DISCOVER_MS = 500       -- task enumeration period
+    LOGTASK_MS  = 10000     -- how often EMTLOG's liveness is checked
+
+    -- $HOSTC_CFG[n].$STATE of a STARTED tag, read off a live V9.40 controller.
+    -- MSG_CONNECT on a tag that is not started BLOCKS; with %NOABORT that
+    -- wedged the task until a power cycle, so it is checked first.
+    TAG_STARTED = 3
+    TAG_TIMEOUT = 15
+
+    -- tick calibration against GET_TIME (the only real-time clock here)
+    CAL_FIRST   = 4
+    CAL_ROLL    = 30
+    CAL_MAX     = 600
+    SECS_DAY    = 86400
+
+    MAXTASK     = 6         -- concurrently tracked TP tasks
+    SCANTASK    = 16        -- task numbers probed during discovery
+    ALM_BATCH   = 20        -- alarms forwarded per pass
+
+    UO_N        = 20        -- UO[1..20] in the uo mask
+    UI_N        = 18        -- UI[1..18] in the ui mask
+    UO_FAULT    = 6
+
+    F_MOVE      = 1         -- flags bit values
+    F_STEP      = 2
+
+    TABC        = 9
+
+VAR
+    ---------------------------------------------------------------- config
+    -- VARs, not CONSTs: they are edited from DATA -> KAREL Vars without
+    -- recompiling. cfg_init only fills unset ones. IN CMOS because V9.40
+    -- puts KAREL variables in DRAM by default, where a cold start would wipe
+    -- the robot's identity and send it to the default hub.
+    cfg_line    IN CMOS : STRING[32]          -- what the hub ROUTES on: the real line name
+    cfg_station IN CMOS : STRING[32]
+    cfg_robot   IN CMOS : STRING[32]          -- e.g. RB01
+    cfg_host    IN CMOS : STRING[20]          -- hub IP
+    cfg_port    IN CMOS : INTEGER             -- hub robot port (15021)
+    cfg_client  IN CMOS : INTEGER             -- client tag for this task, 1..8 -> 'Cn:'
+    cfg_logtag  IN CMOS : INTEGER             -- client tag for EMTLOG (0 = do not run EMTLOG)
+    cfg_sample  IN CMOS : INTEGER             -- loop period ms
+    cfg_tickus  IN CMOS : INTEGER             -- us per $FAST_CLOCK tick, measured by poll_rtc
+    cfg_tponly  IN CMOS : INTEGER             -- 1 = track TP tasks only (keeps system KAREL
+                                              -- tasks such as ATSHELL out of the stack)
+    cfg_palm    IN CMOS : INTEGER             -- alarm drain period ms
+    cfg_myname  IN CMOS : STRING[12]          -- this program's name, never tracked
+    cfg_logname IN CMOS : STRING[12]          -- the log task's program name
+
+    -- Register bindings: 0 = unbound (use the KAREL var above). Lets one image
+    -- deploy everywhere, configured from the pendant or the PLC.
+    cfg_sr_line IN CMOS : INTEGER
+    cfg_sr_stn  IN CMOS : INTEGER
+    cfg_sr_rbt  IN CMOS : INTEGER
+    cfg_sr_host IN CMOS : INTEGER
+    cfg_r_port  IN CMOS : INTEGER
+    cfg_r_hb    IN CMOS : INTEGER             -- R[] heartbeat counter for a BG Logic watchdog
+    cfg_f_run   IN CMOS : INTEGER             -- F[] the watchdog's launch macro is bound to
+    cfg_f_stop  IN CMOS : INTEGER             -- F[] that asks this task (and EMTLOG) to exit
+    -- The remote stop: SET VAR [EMTELEM]cfg_stop = TRUE over KCL (the web
+    -- KCL allows SET VAR, not ABORT) and both tasks exit. Cleared at start.
+    cfg_stop    : BOOLEAN
+
+    told_tag    : BOOLEAN
+
+    ---------------------------------------------------- system variable names
+    -- Verify each against the target controller's VARIABLES screen.
+    sv_mode     : STRING[32]
+    sv_step     : STRING[32]
+    sv_safe     : STRING[32]
+    sv_ovrd     : STRING[32]
+    sv_clock    : STRING[32]
+    sv_move     : STRING[32]
+
+    ---------------------------------------------------------------- socket
+    sock        : FILE
+    tag         : STRING[4]
+    connected   : BOOLEAN
+    seqno       : INTEGER
+    next_try    : INTEGER
+
+    ---------------------------------------------------------------- sampled
+    s_tick      : INTEGER
+    prev_tick   : INTEGER
+    s_mode      : INTEGER
+    s_uo        : INTEGER
+    s_ui        : INTEGER
+    s_safe      : INTEGER
+    s_ovrd      : INTEGER
+    s_flags     : INTEGER
+    p_mode      : INTEGER
+    p_uo        : INTEGER
+    p_ui        : INTEGER
+    p_safe      : INTEGER
+    p_ovrd      : INTEGER
+    p_flags     : INTEGER
+    have_prev   : BOOLEAN
+    last_hb     : INTEGER
+
+    ---------------------------------------------------------------- clock
+    rt_pack     : INTEGER      -- RTC at its last observed 2 s edge
+    rt_tick     : INTEGER      -- tick at that edge
+    cal_tick    : INTEGER
+    cal_tod     : INTEGER
+    cal_want    : INTEGER
+    cal_open    : BOOLEAN
+    clk_sent    : INTEGER      -- tick a Clock record was last sent
+    clk_us      : INTEGER      -- cfg_tickus as last sent
+
+    ---------------------------------------------------------------- tasks
+    tk_no       : ARRAY[MAXTASK] OF INTEGER
+    tk_name     : ARRAY[MAXTASK] OF STRING[36]   -- task name = bottom frame
+    tk_rout     : ARRAY[MAXTASK] OF STRING[36]   -- current routine = top frame
+    tk_line     : ARRAY[MAXTASK] OF INTEGER
+    tk_since    : ARRAY[MAXTASK] OF INTEGER      -- tick the line was entered
+    tk_dwell    : ARRAY[MAXTASK] OF BOOLEAN      -- an open Dwell was sent
+    tk_live     : ARRAY[MAXTASK] OF BOOLEAN
+    last_disc   : INTEGER
+    last_logchk : INTEGER
+
+    ti_vi       : INTEGER
+    ti_vs       : STRING[36]
+    ti_name     : STRING[36]
+    ti_ok       : BOOLEAN
+
+    ---------------------------------------------------------------- alarms
+    -- al_seq persists (CMOS), so a hub outage or a power cycle backfills
+    -- instead of replaying the whole log or skipping what happened while the
+    -- task was down. Only the very first run primes.
+    al_seq      IN CMOS : INTEGER
+    al_prime    IN CMOS : BOOLEAN
+    last_alm    : INTEGER
+
+    tabs        : STRING[1]
+
+--------------------------------------------------------------------------------
+-- helpers
+--------------------------------------------------------------------------------
+
+ROUTINE bitset(v : INTEGER; b : INTEGER) : BOOLEAN
+    -- Bit test by DIV/MOD: KAREL's AND/OR are logical, not bitwise.
+    BEGIN
+        IF (v < 0) OR (b <= 0) THEN
+            RETURN(FALSE)
+        ENDIF
+        RETURN(((v DIV b) MOD 2) = 1)
+    END bitset
+
+ROUTINE i2s(v : INTEGER) : STRING
+    -- CNV_INT_STR blank-pads to the requested width; strip so fields are tight.
+    VAR
+        raw : STRING[12]
+        out : STRING[12]
+        i   : INTEGER
+        c   : STRING[1]
+    BEGIN
+        out = ''
+        CNV_INT_STR(v, 1, 10, raw)
+        IF UNINIT(raw) THEN
+            RETURN('0')
+        ENDIF
+        FOR i = 1 TO STR_LEN(raw) DO
+            c = SUB_STR(raw, i, 1)
+            IF c <> ' ' THEN
+                out = out + c
+            ENDIF
+        ENDFOR
+        IF STR_LEN(out) = 0 THEN
+            RETURN('0')
+        ENDIF
+        RETURN(out)
+    END i2s
+
+ROUTINE clean(s : STRING; maxlen : INTEGER) : STRING
+    -- No field may contain a tab or newline: they are the framing. Control
+    -- characters become spaces and the length is capped (a WRITE item may be
+    -- at most 127 characters). The record's end mark makes a wrapped record
+    -- safe, so the cap is about the item limit, not the line.
+    VAR
+        out  : STRING[127]
+        i, n : INTEGER
+        c    : STRING[1]
+    BEGIN
+        out = ''
+        IF UNINIT(s) THEN
+            RETURN('')
+        ENDIF
+        n = STR_LEN(s)
+        IF n > maxlen THEN
+            n = maxlen
+        ENDIF
+        IF n > 127 THEN
+            n = 127
+        ENDIF
+        FOR i = 1 TO n DO
+            c = SUB_STR(s, i, 1)
+            IF ORD(c, 1) < 32 THEN
+                c = ' '
+            ENDIF
+            out = out + c
+        ENDFOR
+        RETURN(out)
+    END clean
+
+ROUTINE gv_int(nm : STRING) : INTEGER
+    -- -1 = could not read. Never aborts: a sysvar missing on one controller
+    -- must not stop the monitor.
+    VAR
+        entry, v, st : INTEGER
+    BEGIN
+        v = 0
+        GET_VAR(entry, '*SYSTEM*', nm, v, st)
+        IF (st <> 0) OR UNINIT(v) THEN
+            RETURN(-1)
+        ENDIF
+        RETURN(v)
+    END gv_int
+
+ROUTINE gv_bool(nm : STRING) : BOOLEAN
+    -- For variables that really are BOOLEAN ($MOR_GRP[1].$ROB_MOVE): an
+    -- INTEGER read of one fails on the type and would read as FALSE forever.
+    VAR
+        entry, st : INTEGER
+        b : BOOLEAN
+    BEGIN
+        b = FALSE
+        GET_VAR(entry, '*SYSTEM*', nm, b, st)
+        IF st <> 0 THEN
+            RETURN(FALSE)
+        ENDIF
+        IF UNINIT(b) THEN
+            RETURN(FALSE)
+        ENDIF
+        RETURN(b)
+    END gv_bool
+
+ROUTINE tsk_get(tno : INTEGER; attr : INTEGER)
+    -- Selecting by task NUMBER with a blank name makes the controller fill the
+    -- name in (ti_name). Results land in globals, not OUT parameters.
+    VAR
+        nm : STRING[36]
+        st : INTEGER
+    BEGIN
+        nm      = ''
+        ti_vi   = 0
+        ti_vs   = ''
+        ti_name = ''
+        ti_ok   = FALSE
+        GET_TSK_INFO(nm, tno, attr, ti_vi, ti_vs, st)
+        ti_ok = (st = 0)
+        IF ti_ok AND (NOT UNINIT(nm)) THEN
+            ti_name = nm
+        ENDIF
+    END tsk_get
+
+ROUTINE pv(ptype : INTEGER; pno : INTEGER) : INTEGER
+    VAR
+        v, st : INTEGER
+    BEGIN
+        v = 0
+        GET_PORT_VAL(ptype, pno, v, st)
+        IF (st <> 0) OR UNINIT(v) THEN
+            RETURN(0)
+        ENDIF
+        RETURN(v)
+    END pv
+
+ROUTINE sreg(rno : INTEGER; dflt : STRING) : STRING
+    -- A string register, falling back to the KAREL variable when unbound (0),
+    -- unreadable or EMPTY: a blank identity is never announced.
+    VAR
+        st : INTEGER
+        v : STRING[36]
+    BEGIN
+        IF rno <= 0 THEN
+            RETURN(dflt)
+        ENDIF
+        v = ''
+        GET_STR_REG(rno, v, st)
+        IF st <> 0 THEN
+            RETURN(dflt)
+        ENDIF
+        IF UNINIT(v) THEN
+            RETURN(dflt)
+        ENDIF
+        IF STR_LEN(v) = 0 THEN
+            RETURN(dflt)
+        ENDIF
+        RETURN(v)
+    END sreg
+
+ROUTINE nreg(rno : INTEGER; dflt : INTEGER) : INTEGER
+    VAR
+        rflag : BOOLEAN
+        iv, st : INTEGER
+        rv : REAL
+    BEGIN
+        IF rno <= 0 THEN
+            RETURN(dflt)
+        ENDIF
+        iv = 0
+        rv = 0
+        GET_REG(rno, rflag, iv, rv, st)
+        IF st <> 0 THEN
+            RETURN(dflt)
+        ENDIF
+        IF UNINIT(rflag) THEN
+            RETURN(dflt)
+        ENDIF
+        IF rflag THEN
+            iv = TRUNC(rv)
+        ENDIF
+        IF iv <= 0 THEN
+            RETURN(dflt)
+        ENDIF
+        RETURN(iv)
+    END nreg
+
+ROUTINE set_flag(fno : INTEGER; on : BOOLEAN)
+    VAR
+        st, v : INTEGER
+    BEGIN
+        IF fno <= 0 THEN
+            RETURN
+        ENDIF
+        v = 0
+        IF on THEN
+            v = 1
+        ENDIF
+        SET_PORT_VAL(io_flag, fno, v, st)
+    END set_flag
+
+ROUTINE stop_req : BOOLEAN
+    VAR
+        v, st : INTEGER
+    BEGIN
+        IF NOT UNINIT(cfg_stop) THEN
+            IF cfg_stop THEN
+                RETURN(TRUE)
+            ENDIF
+        ENDIF
+        IF cfg_f_stop <= 0 THEN
+            RETURN(FALSE)
+        ENDIF
+        v = 0
+        GET_PORT_VAL(io_flag, cfg_f_stop, v, st)
+        IF st <> 0 THEN
+            RETURN(FALSE)
+        ENDIF
+        RETURN(v <> 0)
+    END stop_req
+
+ROUTINE bump_hb
+    -- The watchdog counter: a counter, not a flag, because a flag left ON by
+    -- an aborted task looks identical to a healthy one.
+    VAR
+        rflag : BOOLEAN
+        iv, st : INTEGER
+        rv : REAL
+    BEGIN
+        IF cfg_r_hb <= 0 THEN
+            RETURN
+        ENDIF
+        iv = 0
+        rv = 0
+        GET_REG(cfg_r_hb, rflag, iv, rv, st)
+        IF st <> 0 THEN
+            RETURN
+        ENDIF
+        IF UNINIT(iv) THEN
+            iv = 0
+        ENDIF
+        IF (iv < 0) OR (iv >= 30000) THEN
+            iv = 0
+        ENDIF
+        SET_INT_REG(cfg_r_hb, iv + 1, st)
+    END bump_hb
+
+ROUTINE tick_now : INTEGER
+    VAR
+        v : INTEGER
+    BEGIN
+        v = gv_int(sv_clock)
+        IF v < 0 THEN
+            RETURN(0)
+        ENDIF
+        RETURN(v)
+    END tick_now
+
+ROUTINE ms_ticks(ms : INTEGER) : INTEGER
+    -- Milliseconds -> ticks, for comparing against $FAST_CLOCK differences.
+    BEGIN
+        IF cfg_tickus <= 0 THEN
+            RETURN(ms)
+        ENDIF
+        RETURN((ms * 1000) DIV cfg_tickus)
+    END ms_ticks
+
+ROUTINE rtc_tod(p : INTEGER) : INTEGER
+    -- Seconds-of-day out of a packed GET_TIME value: 15-11 hour, 10-5 minute,
+    -- 4-0 two-second count. No bitwise operators, so DIV/MOD.
+    VAR
+        r, s2, mi, hr : INTEGER
+    BEGIN
+        s2 = p MOD 32
+        r  = p DIV 32
+        mi = r MOD 64
+        r  = r DIV 64
+        hr = r MOD 32
+        RETURN((hr * 3600) + (mi * 60) + (s2 * 2))
+    END rtc_tod
+
+ROUTINE poll_rtc
+    -- Keep the RTC anchor current and measure how long a tick really is.
+    --
+    -- GET_TIME is the one clock here that runs at real time ($FAST_CLOCK runs
+    -- at the controller's own rate -- 2x slow on RoboGuide). Its 2 s
+    -- granularity is removed by measuring BETWEEN its transitions, and the
+    -- elapsed time is taken from the RTC VALUE, never from a count of observed
+    -- transitions (a slow pass misses some, which biased v1's period down).
+    VAR
+        p, dt, us, secs : INTEGER
+    BEGIN
+        GET_TIME(p)
+        IF p = rt_pack THEN
+            RETURN
+        ENDIF
+        rt_pack = p
+        rt_tick = s_tick
+
+        IF NOT cal_open THEN
+            cal_tick = s_tick
+            cal_tod  = rtc_tod(p)
+            cal_open = TRUE
+            RETURN
+        ENDIF
+        secs = rtc_tod(p) - cal_tod
+        IF secs < 0 THEN
+            secs = secs + SECS_DAY
+        ENDIF
+        IF secs > CAL_MAX THEN
+            cal_open = FALSE
+            RETURN
+        ENDIF
+        IF secs < cal_want THEN
+            RETURN
+        ENDIF
+        dt = s_tick - cal_tick
+        IF dt > 0 THEN
+            us = (secs * 1000000) DIV dt
+            IF (us >= 100) AND (us <= 100000) THEN
+                cfg_tickus = us
+                cal_want   = CAL_ROLL
+            ENDIF
+        ENDIF
+        cal_open = FALSE
+    END poll_rtc
+
+--------------------------------------------------------------------------------
+-- socket
+--------------------------------------------------------------------------------
+
+ROUTINE rd_cfg_regs : BOOLEAN
+    -- Re-read the bound registers. TRUE when anything changed: identity is
+    -- declared once per connection (in the hello), so a renamed robot and a
+    -- moved hub both need a reconnect.
+    VAR
+        nl, ns, nr, nh : STRING[36]
+        np : INTEGER
+        moved : BOOLEAN
+    BEGIN
+        moved = FALSE
+        nl = sreg(cfg_sr_line, cfg_line)
+        ns = sreg(cfg_sr_stn,  cfg_station)
+        nr = sreg(cfg_sr_rbt,  cfg_robot)
+        nh = sreg(cfg_sr_host, cfg_host)
+        np = nreg(cfg_r_port,  cfg_port)
+        IF (nl <> cfg_line) OR (ns <> cfg_station) OR (nr <> cfg_robot) THEN
+            moved = TRUE
+        ENDIF
+        IF (nh <> cfg_host) OR (np <> cfg_port) THEN
+            moved = TRUE
+        ENDIF
+        cfg_line    = nl
+        cfg_station = ns
+        cfg_robot   = nr
+        cfg_host    = nh
+        cfg_port    = np
+        RETURN(moved)
+    END rd_cfg_regs
+
+ROUTINE sock_close
+    VAR
+        st : INTEGER
+    BEGIN
+        IF connected THEN
+            CLOSE FILE sock
+        ENDIF
+        -- Nested, not ANDed: KAREL does not short-circuit.
+        IF NOT UNINIT(tag) THEN
+            IF tag <> '' THEN
+                MSG_DISCO(tag, st)
+            ENDIF
+        ENDIF
+        connected = FALSE
+    END sock_close
+
+ROUTINE shut_down
+    -- A SELF-abort is the one abort %NOABORT does not block. The stop flag is
+    -- left SET so EMTLOG sees it too and exits; cleared again on next start.
+    BEGIN
+        sock_close
+        ABORT
+    END shut_down
+
+ROUTINE send_hello
+    VAR
+        c_mdl, c_sw, c_hst : STRING[36]
+        entry, st : INTEGER
+    BEGIN
+        c_mdl = ''
+        c_sw  = ''
+        c_hst = ''
+        GET_VAR(entry, '*SYSTEM*', '$SCR_GRP[1].$ROBOT_MODEL', c_mdl, st)
+        IF (st <> 0) OR UNINIT(c_mdl) THEN
+            c_mdl = ''
+        ENDIF
+        GET_VAR(entry, '*SYSTEM*', '$APPLICATION[2]', c_sw, st)
+        IF (st <> 0) OR UNINIT(c_sw) THEN
+            c_sw = ''
+        ENDIF
+        GET_VAR(entry, '*SYSTEM*', '$HOSTNAME', c_hst, st)
+        IF (st <> 0) OR UNINIT(c_hst) THEN
+            c_hst = ''
+        ENDIF
+        seqno = seqno + 1
+        WRITE sock ('EMR', tabs, i2s(WIRE_VER), tabs, 'H', tabs, i2s(seqno),
+                    tabs, i2s(s_tick),
+                    tabs, clean(cfg_line, 32), tabs, clean(cfg_station, 32),
+                    tabs, clean(cfg_robot, 32), tabs, 'main', tabs, PROG_VER,
+                    tabs, clean(c_mdl, 36), tabs, clean(c_sw, 36), tabs, clean(c_hst, 36),
+                    tabs, ';', CR)
+    END send_hello
+
+ROUTINE sock_open : BOOLEAN
+    VAR
+        st : INTEGER
+        -- one entry per variable: SET_VAR's entry is a per-variable cache
+        e_rem, e_port, e_udp, e_prot, e_tmo : INTEGER
+        env   : STRING[24]
+        host  : STRING[20]
+        tg    : STRING[4]
+        udp   : BOOLEAN
+        proto : STRING[4]
+        tmo   : INTEGER
+    BEGIN
+        tag = 'C' + i2s(cfg_client) + ':'
+        env = '$HOSTC_CFG[' + i2s(cfg_client) + ']'
+
+        -- the destination, written every connect (safe to repeat)
+        host = cfg_host
+        SET_VAR(e_rem, '*SYSTEM*', env + '.$REMOTE', host, st)
+        SET_VAR(e_port, '*SYSTEM*', env + '.$SERVER_PORT', cfg_port, st)
+        -- TCP, explicitly: the hub's robot listener is a TCP stream
+        udp = FALSE
+        SET_VAR(e_udp, '*SYSTEM*', env + '.$USE_UDP', udp, st)
+
+        -- THE GATE: never MSG_CONNECT a tag that is not started (it blocks).
+        IF gv_int(env + '.$STATE') <> TAG_STARTED THEN
+            -- describe the tag so it comes up configured after the next
+            -- start. Its startup state ($OPER) is left alone: the installer
+            -- sets it, and writing it here undid that at every boot.
+            proto = 'SM'
+            SET_VAR(e_prot, '*SYSTEM*', env + '.$PROTOCOL', proto, st)
+            tmo = TAG_TIMEOUT
+            SET_VAR(e_tmo, '*SYSTEM*', env + '.$TIMEOUT', tmo, st)
+            IF NOT told_tag THEN
+                told_tag = TRUE
+                WRITE ('EMTELEM: client ', tag, ' not started', CR)
+                WRITE ('define once: SETUP > Host Comm > Clients', CR)
+            ENDIF
+            RETURN(FALSE)
+        ENDIF
+        told_tag = FALSE
+
+        MSG_DISCO(tag, st)
+        MSG_CONNECT(tag, st)
+        IF st <> 0 THEN
+            RETURN(FALSE)
+        ENDIF
+        -- NOT ATR_UF: unformatted mode is binary and prefixes every STRING
+        -- with a length byte. Formatted mode writes STRING items raw.
+        CLR_IO_STAT(sock)
+        tg = tag
+        OPEN FILE sock ('RW', tg)
+        IF IO_STATUS(sock) <> 0 THEN
+            MSG_DISCO(tag, st)
+            RETURN(FALSE)
+        ENDIF
+        connected = TRUE
+        seqno = 0
+        send_hello
+        RETURN(TRUE)
+    END sock_open
+
+ROUTINE wr_done
+    -- After every record. A broken socket drops to reconnect; it never reaches
+    -- the robot's program.
+    BEGIN
+        IF IO_STATUS(sock) <> 0 THEN
+            CLR_IO_STAT(sock)
+            sock_close
+            next_try = s_tick + ms_ticks(RETRY_MS)
+        ENDIF
+    END wr_done
+
+--------------------------------------------------------------------------------
+-- record senders. EVERY record is ONE WRITE ending in the TAB ';' end mark:
+-- formatted WRITE wraps at 128 bytes, and the mark is how the hub knows a
+-- wrapped record is complete. Every item is a STRING (i2s / clean).
+--------------------------------------------------------------------------------
+
+ROUTINE send_clock
+    BEGIN
+        IF (NOT connected) OR (rt_pack = 0) THEN
+            RETURN
+        ENDIF
+        seqno = seqno + 1
+        WRITE sock ('EMR', tabs, i2s(WIRE_VER), tabs, 'C', tabs, i2s(seqno),
+                    tabs, i2s(s_tick),
+                    tabs, i2s(rt_pack), tabs, i2s(rt_tick), tabs, i2s(cfg_tickus),
+                    tabs, ';', CR)
+        wr_done
+        clk_sent = s_tick
+        clk_us   = cfg_tickus
+    END send_clock
+
+ROUTINE send_state
+    BEGIN
+        IF NOT connected THEN
+            RETURN
+        ENDIF
+        seqno = seqno + 1
+        WRITE sock ('EMR', tabs, i2s(WIRE_VER), tabs, 'S', tabs, i2s(seqno),
+                    tabs, i2s(s_tick),
+                    tabs, i2s(s_mode), tabs, i2s(s_uo), tabs, i2s(s_ui),
+                    tabs, i2s(s_safe), tabs, i2s(s_ovrd), tabs, i2s(s_flags),
+                    tabs, ';', CR)
+        wr_done
+    END send_state
+
+ROUTINE send_task(slot : INTEGER; tstat : INTEGER)
+    BEGIN
+        IF NOT connected THEN
+            RETURN
+        ENDIF
+        seqno = seqno + 1
+        WRITE sock ('EMR', tabs, i2s(WIRE_VER), tabs, 'T', tabs, i2s(seqno),
+                    tabs, i2s(s_tick),
+                    tabs, i2s(tk_no[slot]), tabs, clean(tk_name[slot], 36),
+                    tabs, clean(tk_rout[slot], 36), tabs, i2s(tstat),
+                    tabs, i2s(tk_line[slot]), tabs, ';', CR)
+        wr_done
+    END send_task
+
+ROUTINE send_dwell(slot : INTEGER; end_tick : INTEGER)
+    BEGIN
+        IF NOT connected THEN
+            RETURN
+        ENDIF
+        seqno = seqno + 1
+        WRITE sock ('EMR', tabs, i2s(WIRE_VER), tabs, 'D', tabs, i2s(seqno),
+                    tabs, i2s(s_tick),
+                    tabs, i2s(tk_no[slot]), tabs, clean(tk_rout[slot], 36),
+                    tabs, i2s(tk_line[slot]), tabs, i2s(tk_since[slot]),
+                    tabs, i2s(end_tick), tabs, ';', CR)
+        wr_done
+    END send_dwell
+
+ROUTINE send_alarm(seq : INTEGER; drops : INTEGER; tint : INTEGER; ecode : INTEGER;
+                   sev : INTEGER; pnam : STRING; estr : STRING; ccode : INTEGER;
+                   cstr : STRING)
+    BEGIN
+        IF NOT connected THEN
+            RETURN
+        ENDIF
+        seqno = seqno + 1
+        WRITE sock ('EMR', tabs, i2s(WIRE_VER), tabs, 'A', tabs, i2s(seqno),
+                    tabs, i2s(s_tick),
+                    tabs, i2s(seq), tabs, i2s(drops), tabs, i2s(tint),
+                    tabs, i2s(ecode), tabs, i2s(sev), tabs, clean(pnam, 16),
+                    tabs, clean(estr, 80), tabs, i2s(ccode), tabs, clean(cstr, 80),
+                    tabs, ';', CR)
+        wr_done
+    END send_alarm
+
+--------------------------------------------------------------------------------
+-- sampling
+--------------------------------------------------------------------------------
+
+ROUTINE port_mask(ptype : INTEGER; n : INTEGER) : INTEGER
+    VAR
+        i, m, bit : INTEGER
+    BEGIN
+        m   = 0
+        bit = 1
+        FOR i = 1 TO n DO
+            IF pv(ptype, i) <> 0 THEN
+                m = m + bit
+            ENDIF
+            bit = bit * 2
+        ENDFOR
+        RETURN(m)
+    END port_mask
+
+ROUTINE sample
+    BEGIN
+        s_mode = gv_int(sv_mode)
+        s_safe = gv_int(sv_safe)
+        s_ovrd = gv_int(sv_ovrd)
+        s_uo   = port_mask(io_uopout, UO_N)
+        s_ui   = port_mask(io_uopin, UI_N)
+        s_flags = 0
+        -- the motion flag is part of change detection, so the record lands when
+        -- the arm starts or stops, not on the next heartbeat
+        IF gv_bool(sv_move) THEN
+            s_flags = s_flags + F_MOVE
+        ENDIF
+        -- $SSR.$SINGLESTEP is a BYTE (read as INTEGER), not a BOOLEAN
+        IF gv_int(sv_step) > 0 THEN
+            s_flags = s_flags + F_STEP
+        ENDIF
+    END sample
+
+ROUTINE st_changed : BOOLEAN
+    BEGIN
+        IF NOT have_prev THEN
+            RETURN(TRUE)
+        ENDIF
+        IF (s_mode <> p_mode) OR (s_uo <> p_uo) OR (s_ui <> p_ui) THEN
+            RETURN(TRUE)
+        ENDIF
+        IF (s_safe <> p_safe) OR (s_ovrd <> p_ovrd) OR (s_flags <> p_flags) THEN
+            RETURN(TRUE)
+        ENDIF
+        RETURN(FALSE)
+    END st_changed
+
+ROUTINE state_latch
+    BEGIN
+        p_mode  = s_mode
+        p_uo    = s_uo
+        p_ui    = s_ui
+        p_safe  = s_safe
+        p_ovrd  = s_ovrd
+        p_flags = s_flags
+        have_prev = TRUE
+    END state_latch
+
+--------------------------------------------------------------------------------
+-- alarms
+--------------------------------------------------------------------------------
+
+ROUTINE drain_alarms
+    -- ERR_DATA's contract, as measured on V9.40P/74: seq in = the last entry
+    -- already read (MAXINT = start at the newest); seq out = the NEXT entry
+    -- after it, the one returned; 0 = nothing newer. Asking from below the
+    -- oldest kept returns the oldest, so (returned - (last + 1)) is how many
+    -- were lost. (Passing last + 1 skipped every other alarm.)
+    -- error_string / cause_string must be at least 40 characters or the
+    -- program ABORTS.
+    VAR
+        seq, want, drops, n : INTEGER
+        ecode, ccode, sev, tint : INTEGER
+        estr, cstr : STRING[80]
+        pnam : STRING[16]
+    BEGIN
+        IF al_prime THEN
+            -- First run ever: start at the newest, do not replay history.
+            seq = MAXINT
+            ERR_DATA(seq, ecode, estr, ccode, cstr, tint, sev, pnam)
+            al_seq   = seq
+            al_prime = FALSE
+            RETURN
+        ENDIF
+        n = 0
+        WHILE n < ALM_BATCH DO
+            want = al_seq + 1
+            seq  = al_seq
+            ERR_DATA(seq, ecode, estr, ccode, cstr, tint, sev, pnam)
+            IF seq = 0 THEN
+                RETURN
+            ENDIF
+            IF UNINIT(estr) THEN
+                estr = ''
+            ENDIF
+            IF UNINIT(cstr) THEN
+                cstr = ''
+            ENDIF
+            IF UNINIT(pnam) THEN
+                pnam = ''
+            ENDIF
+            drops = seq - want
+            IF drops < 0 THEN
+                drops = 0
+            ENDIF
+            send_alarm(seq, drops, tint, ecode, sev, pnam, estr, ccode, cstr)
+            IF NOT connected THEN
+                RETURN           -- not advanced: resent after the reconnect
+            ENDIF
+            al_seq = seq
+            n = n + 1
+        ENDWHILE
+    END drain_alarms
+
+--------------------------------------------------------------------------------
+-- tasks: what each TP task is executing, for the hub's call stack
+--------------------------------------------------------------------------------
+
+ROUTINE slot_find(tno : INTEGER) : INTEGER
+    VAR i : INTEGER
+    BEGIN
+        FOR i = 1 TO MAXTASK DO
+            IF tk_live[i] AND (tk_no[i] = tno) THEN
+                RETURN(i)
+            ENDIF
+        ENDFOR
+        RETURN(0)
+    END slot_find
+
+ROUTINE slot_clear(slot : INTEGER)
+    BEGIN
+        tk_no[slot]    = 0
+        tk_name[slot]  = ''
+        tk_rout[slot]  = ''
+        tk_line[slot]  = -1
+        tk_since[slot] = 0
+        tk_dwell[slot] = FALSE
+        tk_live[slot]  = FALSE
+    END slot_clear
+
+ROUTINE tasks_reset
+    -- Drop tracking WITHOUT sending: a dwell measured across an outage is not
+    -- a dwell. The hub closes its stacks when the connection drops.
+    VAR i : INTEGER
+    BEGIN
+        FOR i = 1 TO MAXTASK DO
+            slot_clear(i)
+        ENDFOR
+    END tasks_reset
+
+ROUTINE close_dwell(slot : INTEGER)
+    BEGIN
+        IF tk_dwell[slot] THEN
+            send_dwell(slot, s_tick)
+            tk_dwell[slot] = FALSE
+        ENDIF
+    END close_dwell
+
+ROUTINE task_gone(slot : INTEGER)
+    -- An empty routine tells the hub the task ended (its stack closes).
+    BEGIN
+        close_dwell(slot)
+        tk_rout[slot] = ''
+        tk_line[slot] = -1
+        send_task(slot, -1)
+        slot_clear(slot)
+    END task_gone
+
+ROUTINE poll_tasks
+    -- THE HOT PATH: only tracked slots are read. A task reports its routine
+    -- (the top of its stack); line changes inside a routine are not records,
+    -- they only open and close dwells.
+    VAR
+        i, lineno, tstat : INTEGER
+        dead : BOOLEAN
+        rout : STRING[36]
+    BEGIN
+        FOR i = 1 TO MAXTASK DO
+            IF tk_live[i] THEN
+                tstat = -1
+                tsk_get(tk_no[i], TSK_STATUS)
+                IF ti_ok THEN
+                    tstat = ti_vi
+                ENDIF
+                dead = (tstat = PG_ABORTED) OR (tstat = PG_ABORTING)
+                rout = ''
+                tsk_get(tk_no[i], TSK_ROUTNAME)
+                IF ti_ok THEN
+                    rout = ti_vs
+                ENDIF
+                IF (STR_LEN(rout) = 0) OR dead THEN
+                    task_gone(i)
+                ELSE
+                    lineno = -1
+                    tsk_get(tk_no[i], TSK_LINENUM)
+                    IF ti_ok THEN
+                        lineno = ti_vi
+                    ENDIF
+                    IF (rout <> tk_rout[i]) OR (lineno <> tk_line[i]) THEN
+                        close_dwell(i)
+                        IF rout <> tk_rout[i] THEN
+                            tk_rout[i] = rout
+                            tk_line[i] = lineno
+                            send_task(i, tstat)
+                        ENDIF
+                        tk_line[i]  = lineno
+                        tk_since[i] = s_tick
+                    ELSE
+                        -- same line: a second of it is a dwell
+                        IF NOT tk_dwell[i] THEN
+                            IF (s_tick - tk_since[i]) >= ms_ticks(DWELL_MS) THEN
+                                send_dwell(i, 0)
+                                tk_dwell[i] = TRUE
+                            ENDIF
+                        ENDIF
+                    ENDIF
+                ENDIF
+            ENDIF
+        ENDFOR
+    END poll_tasks
+
+ROUTINE disc_tasks
+    -- THE COLD PATH, throttled: probe task numbers for live TP tasks not yet
+    -- tracked. Only ALIVE tasks claim a slot -- an aborted task stays in the
+    -- task list indefinitely and would otherwise fill every slot.
+    VAR
+        tno, slot, i, ptype, tstat : INTEGER
+        alive : BOOLEAN
+        prog, tname : STRING[36]
+    BEGIN
+        FOR tno = 1 TO SCANTASK DO
+            IF slot_find(tno) = 0 THEN
+                tsk_get(tno, TSK_PROGNAME)
+                IF ti_ok THEN
+                    prog  = ti_vs
+                    tname = ti_name
+                    IF STR_LEN(tname) = 0 THEN
+                        tname = prog
+                    ENDIF
+                    IF (STR_LEN(prog) > 0) AND (tname <> cfg_myname) AND (tname <> cfg_logname) THEN
+                        ptype = -1
+                        tsk_get(tno, TSK_PROGTYPE)
+                        IF ti_ok THEN
+                            ptype = ti_vi
+                        ENDIF
+                        tstat = -1
+                        tsk_get(tno, TSK_STATUS)
+                        IF ti_ok THEN
+                            tstat = ti_vi
+                        ENDIF
+                        alive = (tstat = PG_RUNNING) OR (tstat = PG_PAUSED)
+                        alive = alive OR (tstat = PG_RUNACCEPT)
+                        IF alive AND ((cfg_tponly <> 1) OR (ptype = PG_MNEMONIC)) THEN
+                            slot = 0
+                            FOR i = 1 TO MAXTASK DO
+                                IF (slot = 0) AND (NOT tk_live[i]) THEN
+                                    slot = i
+                                ENDIF
+                            ENDFOR
+                            IF slot > 0 THEN
+                                tk_no[slot]    = tno
+                                tk_name[slot]  = tname
+                                tk_rout[slot]  = ''
+                                tk_line[slot]  = -1
+                                tk_since[slot] = s_tick
+                                tk_dwell[slot] = FALSE
+                                tk_live[slot]  = TRUE
+                            ENDIF
+                        ENDIF
+                    ENDIF
+                ENDIF
+            ENDIF
+        ENDFOR
+    END disc_tasks
+
+--------------------------------------------------------------------------------
+-- the log task
+--------------------------------------------------------------------------------
+
+ROUTINE keep_logtask
+    -- EMTLOG reads LOGBOOK.LS and program listings: slow file reads that would
+    -- blind this loop for seconds. It runs as its own task; this keeps it
+    -- alive (it is a separate program, so it can be loaded and restarted on
+    -- its own).
+    VAR
+        st, tstat, tno : INTEGER
+        nm : STRING[36]
+    BEGIN
+        IF (cfg_logtag <= 0) OR (STR_LEN(cfg_logname) = 0) THEN
+            RETURN
+        ENDIF
+        nm = cfg_logname
+        tstat = -1
+        tno = 0
+        GET_TSK_INFO(nm, tno, TSK_STATUS, tstat, ti_vs, st)
+        IF st = 0 THEN
+            IF (tstat = PG_RUNNING) OR (tstat = PG_PAUSED) OR (tstat = PG_RUNACCEPT) THEN
+                RETURN
+            ENDIF
+        ENDIF
+        RUN_TASK(cfg_logname, 0, FALSE, FALSE, 0, st)
+    END keep_logtask
+
+--------------------------------------------------------------------------------
+-- init
+--------------------------------------------------------------------------------
+
+ROUTINE cfg_init
+    BEGIN
+        IF UNINIT(cfg_line)    THEN cfg_line    = 'LINE'          ; ENDIF
+        IF UNINIT(cfg_station) THEN cfg_station = 'ST00000'       ; ENDIF
+        IF UNINIT(cfg_robot)   THEN cfg_robot   = 'RB01'          ; ENDIF
+        IF UNINIT(cfg_host)    THEN cfg_host    = '10.200.2.7'    ; ENDIF
+        IF UNINIT(cfg_port)    THEN cfg_port    = 15021           ; ENDIF
+        IF UNINIT(cfg_client)  THEN cfg_client  = 3               ; ENDIF
+        IF UNINIT(cfg_logtag)  THEN cfg_logtag  = 4               ; ENDIF
+        IF UNINIT(cfg_sample)  THEN cfg_sample  = 8               ; ENDIF
+        IF UNINIT(cfg_tickus)  THEN cfg_tickus  = 2000            ; ENDIF
+        IF UNINIT(cfg_tponly)  THEN cfg_tponly  = 1               ; ENDIF
+        IF UNINIT(cfg_palm)    THEN cfg_palm    = 100             ; ENDIF
+        IF UNINIT(cfg_myname)  THEN cfg_myname  = 'EMTELEM'       ; ENDIF
+        IF UNINIT(cfg_logname) THEN cfg_logname = 'EMTLOG'        ; ENDIF
+
+        IF UNINIT(cfg_sr_line) THEN cfg_sr_line = 0               ; ENDIF
+        IF UNINIT(cfg_sr_stn)  THEN cfg_sr_stn  = 0               ; ENDIF
+        IF UNINIT(cfg_sr_rbt)  THEN cfg_sr_rbt  = 0               ; ENDIF
+        IF UNINIT(cfg_sr_host) THEN cfg_sr_host = 0               ; ENDIF
+        IF UNINIT(cfg_r_port)  THEN cfg_r_port  = 0               ; ENDIF
+        IF UNINIT(cfg_r_hb)    THEN cfg_r_hb    = 0               ; ENDIF
+        IF UNINIT(cfg_f_run)   THEN cfg_f_run   = 0               ; ENDIF
+        IF UNINIT(cfg_f_stop)  THEN cfg_f_stop  = 0               ; ENDIF
+
+        IF UNINIT(sv_mode)  THEN sv_mode  = '$MSKKEY'               ; ENDIF
+        IF UNINIT(sv_step)  THEN sv_step  = '$SSR.$SINGLESTEP'      ; ENDIF
+        IF UNINIT(sv_safe)  THEN sv_safe  = '$MOR.$SAFETY_STAT'     ; ENDIF
+        IF UNINIT(sv_ovrd)  THEN sv_ovrd  = '$MCR.$GENOVERRIDE'     ; ENDIF
+        IF UNINIT(sv_clock) THEN sv_clock = '$FAST_CLOCK'           ; ENDIF
+        IF UNINIT(sv_move)  THEN sv_move  = '$MOR_GRP[1].$ROB_MOVE' ; ENDIF
+
+        IF cfg_sample < 8 THEN cfg_sample = 8 ; ENDIF
+        IF cfg_tickus < 100 THEN cfg_tickus = 2000 ; ENDIF
+        IF cfg_client < 1 THEN cfg_client = 1 ; ENDIF
+        IF cfg_client > 8 THEN cfg_client = 8 ; ENDIF
+        IF cfg_palm < 20 THEN cfg_palm = 20 ; ENDIF
+
+        -- alarm cursor: persists across power cycles
+        IF UNINIT(al_seq)   THEN al_seq   = 0    ; ENDIF
+        IF UNINIT(al_prime) THEN al_prime = TRUE ; ENDIF
+    END cfg_init
+
+ROUTINE al_resync
+    -- A saved cursor AHEAD of the newest entry means the alarm log was cleared
+    -- since it was saved; ERR_DATA would answer "nothing newer" forever. Start
+    -- again from the newest. Run once at start.
+    VAR
+        seq, ecode, ccode, sev, tint : INTEGER
+        estr, cstr : STRING[80]
+        pnam : STRING[16]
+    BEGIN
+        IF al_prime THEN
+            RETURN
+        ENDIF
+        seq = MAXINT
+        ERR_DATA(seq, ecode, estr, ccode, cstr, tint, sev, pnam)
+        IF (seq > 0) AND (seq < al_seq) THEN
+            al_seq = seq
+        ENDIF
+    END al_resync
+
+ROUTINE sess_reset
+    -- Everything that must not carry across a connection; the alarm cursor
+    -- deliberately does, so a reconnect backfills.
+    BEGIN
+        have_prev = FALSE
+        last_hb   = 0
+        last_alm  = 0
+        last_disc = 0
+        clk_sent  = 0
+        clk_us    = 0
+        tasks_reset
+    END sess_reset
+
+ROUTINE state_init
+    BEGIN
+        tag  = ''
+        tabs = CHR(TABC)
+        seqno       = 0
+        connected   = FALSE
+        next_try    = 0
+        told_tag    = FALSE
+        s_tick      = 0
+        prev_tick   = 0
+        rt_pack     = 0
+        rt_tick     = 0
+        cal_open    = FALSE
+        cal_tod     = 0
+        cal_tick    = 0
+        cal_want    = CAL_FIRST
+        last_logchk = 0
+        s_mode = -1
+        s_uo   = 0
+        s_ui   = 0
+        s_safe = 0
+        s_ovrd = 0
+        s_flags = 0
+        sess_reset
+    END state_init
+
+--------------------------------------------------------------------------------
+-- main
+--------------------------------------------------------------------------------
+
+BEGIN
+    cfg_init
+    al_resync
+    state_init
+    s_tick = tick_now
+    poll_rtc
+
+    -- Clearing the run request acknowledges the launch to a BG Logic
+    -- watchdog; clearing the stop request lets a restart run.
+    set_flag(cfg_f_run, FALSE)
+    set_flag(cfg_f_stop, FALSE)
+    cfg_stop = FALSE
+    IF rd_cfg_regs THEN
+        next_try = 0
+    ENDIF
+
+    WHILE TRUE DO
+        s_tick = tick_now
+        IF s_tick < prev_tick THEN
+            -- tick wrap or controller restart: every tick baseline is void
+            sess_reset
+            sock_close
+            next_try = 0
+        ENDIF
+        prev_tick = s_tick
+        poll_rtc
+
+        IF stop_req THEN
+            shut_down
+        ENDIF
+
+        IF NOT connected THEN
+            IF s_tick >= next_try THEN
+                IF sock_open THEN
+                    sess_reset
+                ELSE
+                    next_try = s_tick + ms_ticks(RETRY_MS)
+                ENDIF
+            ENDIF
+        ENDIF
+
+        IF connected THEN
+            -- The RTC anchor: on the first edge of a session, when the
+            -- measured tick changed, and every CLOCK_MS.
+            IF rt_pack <> 0 THEN
+                IF (clk_sent = 0) OR (cfg_tickus <> clk_us) OR
+                   ((s_tick - clk_sent) >= ms_ticks(CLOCK_MS)) THEN
+                    IF rt_tick = s_tick THEN
+                        send_clock
+                    ENDIF
+                ENDIF
+            ENDIF
+
+            IF (s_tick - last_alm) >= ms_ticks(cfg_palm) THEN
+                last_alm = s_tick
+                drain_alarms
+            ENDIF
+
+            sample
+            IF st_changed OR ((s_tick - last_hb) >= ms_ticks(HB_MS)) THEN
+                send_state
+                state_latch
+                last_hb = s_tick
+                bump_hb
+                IF rd_cfg_regs THEN
+                    sock_close            -- identity or hub moved: new hello
+                    next_try = 0
+                ENDIF
+            ENDIF
+
+            poll_tasks
+            IF (s_tick - last_disc) >= ms_ticks(DISCOVER_MS) THEN
+                last_disc = s_tick
+                disc_tasks
+            ENDIF
+        ENDIF
+
+        IF (s_tick - last_logchk) >= ms_ticks(LOGTASK_MS) THEN
+            last_logchk = s_tick
+            keep_logtask
+        ENDIF
+
+        IF stop_req THEN
+            shut_down
+        ENDIF
+        DELAY cfg_sample
+    ENDWHILE
+END emtelem

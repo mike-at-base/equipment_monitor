@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
-import { NavLink, Route, Routes, useNavigate, useParams, useSearchParams } from "react-router-dom";
-import { api, CycleRow, fmtClock, fmtHuman, fmtMs, fmtSec, fmtSince, SeqConfig, stateColor, isStepSentinel, stepKindLabel, stepLabel, StepStat, STATE_LABEL, STATE_ORDER, TaskStats, TasksResp, Utilization, winLabel } from "../api";
-import { Bars, BoxPlot, ErrorBox, Gantt, Histogram, Loading, MultiLine, PercentileBand, StackedBars, StateChip, Trend, useAsync, useNow, usePolledAsync, useWindow, VBars } from "../components/ui";
+import { NavLink, Route, Routes, useNavigate, useParams } from "react-router-dom";
+import { api, CycleRow, fmtClock, fmtHuman, fmtMs, fmtSec, fmtSince, SeqConfig, stateColor, isStepSentinel, stepKindLabel, stepLabel, StepStat, STATE_LABEL, STATE_ORDER, Utilization, winLabel } from "../api";
+import { Bars, BoxPlot, ErrorBox, Gantt, Histogram, Loading, PercentileBand, StackedBars, StateChip, Trend, useAsync, useNow, usePolledAsync, useWindow, VBars } from "../components/ui";
 
 // EM drill-down: Steps / Cycles / Availability / Alarms
 export default function EMPage() {
@@ -301,20 +301,20 @@ const CYCLE_METRICS = [
 // Same three views the Step history tab gives, for whole cycles: how total
 // splits against work/exchange, the distribution SHAPE, and whether it is
 // drifting.
-function CycleShapeAndDrift({ l, s, e, task }: P & { task?: string }) {
+function CycleShapeAndDrift({ l, s, e }: P) {
   const { win } = useWindow();
   const [metric, setMetric] = useState("total");
   const [bucketSel, setBucketSel] = useState("auto");
-  const q = usePolledAsync(() => api.cycleDetail(l, s, e, win, metric, bucketSel, task),
-    [l, s, e, win, metric, bucketSel, task]);
+  const q = usePolledAsync(() => api.cycleDetail(l, s, e, win, metric, bucketSel),
+    [l, s, e, win, metric, bucketSel]);
   if (q.err) return <ErrorBox err={q.err} />;
   if (!q.data) return <Loading />;
   const { spread, histogram: h, drift, bucket: resolved } = q.data;
   const total = h.bins.reduce((a, b) => a + b, 0) + h.overflow;
   const metricLabel = CYCLE_METRICS.find((m) => m.key === metric)?.label ?? metric;
   // Only offer metrics the data actually has. work/exchange need a configured
-  // cycle-complete step; a robot task has neither, and a picker whose other two
-  // buttons always draw an empty chart reads as a broken page.
+  // cycle-complete step, and a picker whose other two buttons always draw an
+  // empty chart reads as a broken page.
   const haveMetrics = CYCLE_METRICS.filter(
     (m) => m.key === "total" || spread.some((r) => r.name === m.key));
 
@@ -387,19 +387,7 @@ function CycleShapeAndDrift({ l, s, e, task }: P & { task?: string }) {
 
 function Cycles({ l, s, e }: P) {
   const { win } = useWindow();
-  // A robot's cycles are per-task, so the task breakdown is fetched first: it
-  // decides whether this page shows one blended distribution (a PLC EM) or a
-  // per-task view (a robot).
-  const tq = usePolledAsync(() => api.tasks(l, s, e, win), [l, s, e, win]);
-  const [sp, setSp] = useSearchParams();
-  const task = sp.get("task") ?? "";
-  const setTask = (t: string) => {
-    const next = new URLSearchParams(sp);
-    if (t) next.set("task", t);
-    else next.delete("task");
-    setSp(next, { replace: true });
-  };
-  const q = usePolledAsync(() => api.cycles(l, s, e, win, task), [l, s, e, win, task]);
+  const q = usePolledAsync(() => api.cycles(l, s, e, win), [l, s, e, win]);
   const [selTs, setSelTs] = useState<string>();
   const [pct, setPct] = useState<string>();
   const waterfallRef = useRef<HTMLDivElement>(null);
@@ -408,11 +396,6 @@ function Cycles({ l, s, e }: P) {
   const { stats, cycles } = q.data;
   const points = [...cycles].reverse().map((c) => ({ t: Date.parse(c.start_ts), v: c.total_ms }));
   const selected = cycles.find((c) => c.start_ts === selTs) ?? cycles[0];
-  // Robot iff the hub has task-bounded cycles for it. Driven by the data rather
-  // than a machine-type field, so a PLC EM renders exactly as it always has.
-  const tasks = tq.data?.tasks ?? [];
-  const isRobot = tasks.length > 0 || !!tq.data?.dispatcher;
-  const hasMotion = tq.data?.has_motion ?? false;
 
   // Percentiles come from percentile_cont, which INTERPOLATES — the p50
   // value often belongs to no actual cycle. And the stats span the whole
@@ -437,51 +420,22 @@ function Cycles({ l, s, e }: P) {
 
   return (
     <>
-      {isRobot ? (
-        <div className="tiles" style={{ marginTop: 16 }}>
-          <T label={task ? "Cycles · this task" : "Cycles · all tasks"} v={`${stats.count}`} />
-          <T label="Per hour" v={stats.per_hour != null ? `${stats.per_hour}` : "–"} />
-          <T label="p50" v={fmtSec(stats.p50_ms)} {...pctTile("p50", stats.p50_ms)} />
-          <T label="p90" v={fmtSec(stats.p90_ms)} {...pctTile("p90", stats.p90_ms)} />
-          <T label="Tasks seen" v={`${tasks.length}`} />
-          {hasMotion && (
-            <T label="In motion" v={pctOf(tq.data?.moving_ms, tq.data?.busy_ms)}
-               title="Share of time inside a task that the robot was actually moving" />
-          )}
-          <T label="Wait for PLC" v={fmtSec(tq.data?.gap_p50_ms ?? undefined)}
-             title="Median time in the dispatcher between tasks — waiting to be given work" />
-          <T label="Interrupted" v={`${stats.interrupted}`} />
-        </div>
-      ) : (
-        <div className="tiles" style={{ marginTop: 16 }}>
-          <T label="Cycles" v={`${stats.count}`} />
-          <T label="Per hour" v={stats.per_hour != null ? `${stats.per_hour}` : "–"} />
-          <T label="p10" v={fmtSec(stats.p10_ms)} {...pctTile("p10", stats.p10_ms)} />
-          <T label="p50" v={fmtSec(stats.p50_ms)} {...pctTile("p50", stats.p50_ms)} />
-          <T label="p90" v={fmtSec(stats.p90_ms)} {...pctTile("p90", stats.p90_ms)} />
-          <T label="Work avg" v={fmtSec(stats.work_avg_ms)} />
-          <T label="Exchange avg" v={fmtSec(stats.exchange_avg_ms)} />
-          <T label="Interrupted" v={`${stats.interrupted}`} />
-        </div>
-      )}
-      {isRobot && (
-        <TaskBreakdown resp={tq.data!} sel={task} onSelect={setTask} />
-      )}
-      {isRobot && tasks.length > 1 && <TaskDrift l={l} s={s} e={e} tasks={tasks} />}
+      <div className="tiles" style={{ marginTop: 16 }}>
+        <T label="Cycles" v={`${stats.count}`} />
+        <T label="Per hour" v={stats.per_hour != null ? `${stats.per_hour}` : "–"} />
+        <T label="p10" v={fmtSec(stats.p10_ms)} {...pctTile("p10", stats.p10_ms)} />
+        <T label="p50" v={fmtSec(stats.p50_ms)} {...pctTile("p50", stats.p50_ms)} />
+        <T label="p90" v={fmtSec(stats.p90_ms)} {...pctTile("p90", stats.p90_ms)} />
+        <T label="Work avg" v={fmtSec(stats.work_avg_ms)} />
+        <T label="Exchange avg" v={fmtSec(stats.exchange_avg_ms)} />
+        <T label="Interrupted" v={`${stats.interrupted}`} />
+      </div>
       <div className="card">
-        <h2>
-          Cycle time trend ({winLabel(win)})
-          {task && <span className="muted" style={{ fontWeight: 400 }}> · {task}</span>}
-        </h2>
-        {isRobot && !task && tasks.length > 1 && (
-          <p className="muted" style={{ marginTop: 0, fontSize: 13 }}>
-            Every task on one line. Pick a task above to read one of them on its own.
-          </p>
-        )}
+        <h2>Cycle time trend ({winLabel(win)})</h2>
         <Trend points={points} unit="s" />
       </div>
-      <Throughput l={l} s={s} e={e} task={task} />
-      <CycleShapeAndDrift l={l} s={s} e={e} task={task} />
+      <Throughput l={l} s={s} e={e} />
+      <CycleShapeAndDrift l={l} s={s} e={e} />
       {selected && (
         <div className="card" ref={waterfallRef}>
           <div style={{ display: "flex", justifyContent: "space-between", alignItems: "baseline", flexWrap: "wrap", gap: 8 }}>
@@ -499,20 +453,14 @@ function Cycles({ l, s, e }: P) {
         </div>
       )}
       <div className="card">
-        <h2>Cycles{task && <span className="muted" style={{ fontWeight: 400 }}> · {task}</span>}</h2>
+        <h2>Cycles</h2>
         <div className="tablewrap">
           <table className="data">
             <thead><tr>
               <th>Start</th>
-              {isRobot && <th>Task</th>}
-              {isRobot && <th style={{ textAlign: "right" }}>GI</th>}
               <th style={{ textAlign: "right" }}>Total</th>
-              {isRobot
-                ? hasMotion && <th style={{ textAlign: "right" }}>Moving</th>
-                : <>
-                    <th style={{ textAlign: "right" }}>Work</th>
-                    <th style={{ textAlign: "right" }}>Exchange</th>
-                  </>}
+              <th style={{ textAlign: "right" }}>Work</th>
+              <th style={{ textAlign: "right" }}>Exchange</th>
               <th>Interrupted</th>
             </tr></thead>
             <tbody>
@@ -520,19 +468,9 @@ function Cycles({ l, s, e }: P) {
                 <tr key={i} onClick={() => { setSelTs(c.start_ts); setPct(undefined); }}
                     className={c.start_ts === selected?.start_ts ? "sel" : "clickable"}>
                   <td className="num">{fmtClock(c.start_ts)}</td>
-                  {isRobot && <td className="mono">{c.task_prog || "–"}</td>}
-                  {isRobot && <td className="num">{c.task_no != null && c.task_no >= 0 ? c.task_no : "–"}</td>}
                   <td className="num">{fmtSec(c.total_ms)}</td>
-                  {isRobot
-                    ? hasMotion && (
-                        <td className="num" title={`${pctOf(c.moving_ms, c.total_ms)} of the cycle`}>
-                          {fmtSec(c.moving_ms)}
-                        </td>
-                      )
-                    : <>
-                        <td className="num">{fmtSec(c.work_ms)}</td>
-                        <td className="num">{fmtSec(c.exchange_ms)}</td>
-                      </>}
+                  <td className="num">{fmtSec(c.work_ms)}</td>
+                  <td className="num">{fmtSec(c.exchange_ms)}</td>
                   <td>{c.interrupted ? <span className="chip" style={{ background: "var(--st-blocked)" }}>yes</span> : ""}</td>
                 </tr>
               ))}
@@ -544,200 +482,15 @@ function Cycles({ l, s, e }: P) {
   );
 }
 
-// ── robot task breakdown ─────────────────────────────────────────────────
-
-// One colour per task program, stable across the breakdown, the motion bars and
-// the drift chart, so a task can be followed between them by colour alone.
-const TASK_COLORS = ["#048ee5", "#77a45a", "#9b59b6", "#ed6c30", "#1e4d2b",
-                     "#c51808", "#f7c33c", "#54524f"];
-const taskColor = (i: number) => TASK_COLORS[i % TASK_COLORS.length];
-
-// pctOf renders a share as a percentage, and renders nothing rather than "0%"
-// when the denominator is missing. A confident 0% is worse than a dash.
-function pctOf(part?: number, whole?: number): string {
-  if (part == null || !whole) return "–";
-  return `${Math.round((part / whole) * 100)}%`;
-}
-
-// The per-task table is the centre of the robot cycle-time view.
-//
-// A robot does not have "a" cycle time: it has one per task the PLC dispatches.
-// Averaging across tasks answers no question anyone asks -- "is TASK5 slower
-// than it was?" needs TASK5 alone -- so this table is both the summary and the
-// filter for everything below it.
-function TaskBreakdown({ resp, sel, onSelect }: {
-  resp: TasksResp;
-  sel: string;
-  onSelect: (t: string) => void;
-}) {
-  const { tasks, has_motion: hasMotion } = resp;
-  if (tasks.length === 0) {
-    return (
-      <div className="card">
-        <h2>Tasks</h2>
-        <p className="muted" style={{ margin: 0 }}>
-          {resp.dispatcher
-            ? <>No completed tasks in this window. A cycle is recorded when execution
-                leaves <code>{resp.dispatcher}</code> and returns to it.</>
-            : <>No dispatcher program configured, so task cycles are not being
-                measured. Set it on the Config tab — typically <code>PNS0001</code>,
-                the program that loops waiting for a task number from the PLC.</>}
-        </p>
-      </div>
-    );
-  }
-  const busy = resp.busy_ms || 1;
-  return (
-    <div className="card">
-      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "baseline", flexWrap: "wrap", gap: 8 }}>
-        <h2 style={{ margin: 0 }}>Tasks</h2>
-        <span className="muted" style={{ fontSize: 13 }}>
-          dispatched by <code>{resp.dispatcher || "–"}</code> · click a task to scope the page
-        </span>
-      </div>
-      <div className="tablewrap">
-        <table className="data">
-          <thead><tr>
-            <th>Task program</th>
-            <th style={{ textAlign: "right" }}>GI</th>
-            <th style={{ textAlign: "right" }}>Cycles</th>
-            <th style={{ textAlign: "right" }}>p50</th>
-            <th style={{ textAlign: "right" }}>p90</th>
-            <th style={{ textAlign: "right" }}>Min</th>
-            <th style={{ textAlign: "right" }}>Max</th>
-            {hasMotion && <th style={{ textAlign: "right" }}>Moving</th>}
-            <th style={{ textAlign: "right" }}>Share of task time</th>
-            <th style={{ textAlign: "right" }}>Interrupted</th>
-          </tr></thead>
-          <tbody>
-            {tasks.map((t, i) => (
-              <tr key={t.task_prog}
-                  className={t.task_prog === sel ? "sel" : "clickable"}
-                  onClick={() => onSelect(t.task_prog === sel ? "" : t.task_prog)}>
-                <td className="mono">
-                  <span className="tk-swatch" style={{ background: taskColor(i) }} />
-                  {t.task_prog}
-                </td>
-                <td className="num">{t.task_nos.length ? t.task_nos.join(", ") : "–"}</td>
-                <td className="num">{t.count}</td>
-                <td className="num">{fmtSec(t.p50_ms)}</td>
-                <td className="num">{fmtSec(t.p90_ms)}</td>
-                <td className="num">{fmtSec(t.min_ms)}</td>
-                <td className="num">{fmtSec(t.max_ms)}</td>
-                {hasMotion && (
-                  <td className="num" title={`${fmtSec(t.moving_ms)} of ${fmtSec(t.total_ms)}`}>
-                    {pctOf(t.moving_ms, t.total_ms)}
-                  </td>
-                )}
-                <td className="num">{pctOf(t.total_ms, busy)}</td>
-                <td className="num">{t.interrupted || ""}</td>
-              </tr>
-            ))}
-          </tbody>
-        </table>
-      </div>
-      {sel && (
-        <p className="muted" style={{ margin: "10px 0 0", fontSize: 13 }}>
-          Scoped to <b>{sel}</b>.{" "}
-          <button type="button" className="linkbtn" onClick={() => onSelect("")}>
-            Show all tasks
-          </button>
-        </p>
-      )}
-      {hasMotion && <TaskMotion tasks={tasks} />}
-    </div>
-  );
-}
-
-// Motion vs waiting, per task.
-//
-// This is the whole point of shipping a moving flag instead of parsing programs:
-// the split is exact milliseconds from closed intervals, and it keeps working
-// when a program is re-taught. "Waiting" is everything that is not motion --
-// dwell on an input, a handshake with the PLC, a grip time -- which is why it is
-// labelled by what it is not.
-function TaskMotion({ tasks }: { tasks: TaskStats[] }) {
-  return (
-    <div style={{ marginTop: 14 }}>
-      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "baseline", flexWrap: "wrap", gap: 8 }}>
-        <h3 className="cfg-sub" style={{ margin: 0 }}>Motion vs waiting</h3>
-        <span className="muted" style={{ fontSize: 13 }}>
-          share of each task spent actually moving
-        </span>
-      </div>
-      <StackedBars
-        labels={tasks.map((t) => t.task_prog)}
-        series={[
-          { name: "moving", color: "var(--st-productive)",
-            values: tasks.map((t) => t.moving_ms / 60000) },
-          { name: "waiting", color: "var(--st-wait)",
-            values: tasks.map((t) => Math.max(t.total_ms - t.moving_ms, 0) / 60000) },
-        ]}
-        percent />
-    </div>
-  );
-}
-
-// Per-task medians over time. Blending tasks makes drift unreadable: a shift
-// that ran more of the slow task looks identical to every task slowing down.
-function TaskDrift({ l, s, e, tasks }: P & { tasks: TaskStats[] }) {
-  const { win } = useWindow();
-  const [bucketSel, setBucketSel] = useState("auto");
-  const q = usePolledAsync(() => api.taskDrift(l, s, e, win, bucketSel),
-    [l, s, e, win, bucketSel]);
-  if (q.err) return <ErrorBox err={q.err} />;
-  if (!q.data) return <Loading />;
-
-  // One shared x-axis of buckets, so the series line up and a gap in one task
-  // stays a gap instead of shifting its points left.
-  const stamps = [...new Set(q.data.series.flatMap((s2) => s2.points.map((p) => p.bucket_ts)))].sort();
-  // Colour by position in the breakdown, not in this response, so a task keeps
-  // its colour even in a bucket range where it never ran.
-  const colorOf = (prog: string) => {
-    const i = tasks.findIndex((t) => t.task_prog === prog);
-    return taskColor(i < 0 ? tasks.length : i);
-  };
-  const series = q.data.series.map((s2) => {
-    const by = new Map(s2.points.map((p) => [p.bucket_ts, p.p50_ms]));
-    return {
-      name: s2.task_prog, color: colorOf(s2.task_prog),
-      values: stamps.map((ts) => by.get(ts) ?? undefined),
-    };
-  });
-
-  return (
-    <div className="card">
-      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "baseline", flexWrap: "wrap", gap: 8 }}>
-        <h2 style={{ margin: 0 }}>Task drift · median cycle</h2>
-        <div className="winpick" role="group" aria-label="bucket size">
-          {DRIFT_BUCKETS.map((b) => (
-            <button key={b} className={b === bucketSel ? "active" : ""}
-                    onClick={() => setBucketSel(b)}>
-              {b === "auto" ? `auto · ${q.data!.bucket}` : b}
-            </button>
-          ))}
-        </div>
-      </div>
-      <p className="muted" style={{ marginTop: 0, fontSize: 13 }}>
-        One line per task. A break in a line means the task was not called in
-        that bucket.
-      </p>
-      <MultiLine series={series}
-                 labels={stamps.map((ts) => flowBucketLabel(ts, q.data!.bucket))}
-                 fmt={(v) => fmtSec(v)} />
-    </div>
-  );
-}
-
 const BUCKETS = ["15m", "30m", "1h"];
 
 // Completed-cycle counts over the window, bucketed by a user-chosen width
 // (default 1h). Actual counts, not a rate.
-function Throughput({ l, s, e, task }: P & { task?: string }) {
+function Throughput({ l, s, e }: P) {
   const { win } = useWindow();
   const [bucket, setBucket] = useState("1h");
-  const q = usePolledAsync(() => api.throughput(l, s, e, win, bucket, task),
-    [l, s, e, win, bucket, task]);
+  const q = usePolledAsync(() => api.throughput(l, s, e, win, bucket),
+    [l, s, e, win, bucket]);
   const bars = (q.data?.buckets ?? []).map((b) => ({
     t: Date.parse(b.bucket_ts), v: b.count,
     label: fmtClock(b.bucket_ts).replace(/:\d\d /, " "),
@@ -1349,7 +1102,6 @@ function Debug({ l, s, e }: P) {
 function Config({ l, s, e }: P) {
   const q = useAsync(() => api.emConfig(l, s, e), [l, s, e]);
   const [displayName, setDisplayName] = useState("");
-  const [dispatcher, setDispatcher] = useState("");
   const [confirmed, setConfirmed] = useState(false);
   const [seqs, setSeqs] = useState<SeqConfig[]>([]);
   const [observed, setObserved] = useState<Record<number, string[]>>({});
@@ -1362,7 +1114,6 @@ function Config({ l, s, e }: P) {
     if (!q.data) return;
     const c = q.data;
     setDisplayName(c.display_name);
-    setDispatcher(c.dispatcher_prog ?? "");
     setConfirmed(c.confirmed);
     const obs: Record<number, string[]> = {};
     for (const o of c.observed) obs[o.seq_index] = o.steps;
@@ -1415,8 +1166,7 @@ function Config({ l, s, e }: P) {
     }));
   const save = () => {
     setSaving(true); setSaved(false); setSaveErr(undefined);
-    api.saveEMConfig(l, s, e, { display_name: displayName, confirmed, sequences: seqs,
-                                dispatcher_prog: dispatcher })
+    api.saveEMConfig(l, s, e, { display_name: displayName, confirmed, sequences: seqs })
       .then(() => setSaved(true)).catch(setSaveErr).finally(() => setSaving(false));
   };
   const del = () => {
@@ -1435,19 +1185,6 @@ function Config({ l, s, e }: P) {
       <div className="cfg-field">
         <label>Display name</label>
         <input value={displayName} onChange={(ev) => setDisplayName(ev.target.value)} placeholder={c.em_label} />
-      </div>
-
-      <h3 className="cfg-sub">Robot task cycles</h3>
-      <div className="cfg-field">
-        <label>Dispatcher program</label>
-        <input value={dispatcher} onChange={(ev) => setDispatcher(ev.target.value)}
-               placeholder="PNS0001" />
-        <span className="cfg-help">
-          For a FANUC robot: the program that loops waiting for a task number from
-          the PLC. A task cycle is timed from execution leaving this program to it
-          returning, so a subprogram call stays part of the same cycle. Leave blank
-          on a PLC equipment module — nothing is measured until it is set.
-        </span>
       </div>
 
       <h3 className="cfg-sub">Sequences</h3>

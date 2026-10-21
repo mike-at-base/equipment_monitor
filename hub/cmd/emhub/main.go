@@ -3,6 +3,7 @@
 //	emhub -config ../config.yaml
 //
 // Env:
+//
 //	EMHUB_DSN   postgres DSN (default local dev TimescaleDB, db "emhub")
 //	EMHUB_HTTP  http listen address for /healthz + /api/v2/live (default :8060)
 //	EMHUB_READONLY_USER/_PASSWORD  optional SELECT-only login for external
@@ -17,11 +18,13 @@ import (
 	"os"
 	"os/signal"
 	"strconv"
+	"syscall"
 	"time"
 
 	"github.com/mike-at-base/equipment_monitor/hub/internal/api"
 	"github.com/mike-at-base/equipment_monitor/hub/internal/ingest"
 	"github.com/mike-at-base/equipment_monitor/hub/internal/mcpserv"
+	"github.com/mike-at-base/equipment_monitor/hub/internal/robot"
 	"github.com/mike-at-base/equipment_monitor/hub/internal/store"
 	"github.com/mike-at-base/equipment_monitor/hub/internal/tracker"
 	"github.com/mike-at-base/equipment_monitor/hub/web"
@@ -44,7 +47,9 @@ func main() {
 	}
 	log := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: lvl}))
 
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	// SIGTERM is what `docker stop` sends; without it the process died on the
+	// spot and every EM's and robot's open interval was lost.
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
 	dsn := env("EMHUB_DSN",
@@ -96,7 +101,6 @@ func main() {
 				}
 				trackers[key] = tracker.New(tracker.Config{
 					EMID: e.ID, Line: l.Name, Station: st.Name, EMLabel: e.EMLabel, Sequences: seqs,
-					Dispatcher: e.Dispatcher,
 				}, pg)
 				total++
 			}
@@ -104,7 +108,12 @@ func main() {
 	}
 	log.Info("loaded hierarchy", "lines", len(recs), "ems", total)
 
-	go pg.Run(ctx)
+	// The writer stops on its own context, cancelled only after the final
+	// FlushAll calls below have queued their rows. On the signal context it
+	// drained and exited first, and those rows -- every open interval -- were
+	// dropped on every shutdown.
+	writerCtx, stopWriter := context.WithCancel(context.Background())
+	go pg.Run(writerCtx)
 
 	// discoverer: auto-register a v4 EM (line->station->em) on first sight, unconfirmed.
 	discover := func(line, station, emLabel string, wireVer int) (*tracker.EM, error) {
@@ -136,11 +145,6 @@ func main() {
 			m[s.Index] = toSeqConfig(s)
 		}
 		svc.SetSequences(emID, m)
-		if prog, err := pg.DispatcherFor(ctx, emID); err == nil {
-			svc.SetDispatcher(emID, prog)
-		} else {
-			log.Warn("reload dispatcher", "em", emID, "err", err)
-		}
 		if r, err := pg.LoadHierarchy(ctx); err == nil {
 			apiSrv.SetLines(buildAPILines(r))
 		}
@@ -174,6 +178,22 @@ func main() {
 	}, onConfigChange, onDelete)
 	apiSrv.Register(mux)
 	mux.HandleFunc("/mcp", mcpserv.Handler(mux))
+
+	// Robots are their own device type with their own TCP listener: the
+	// standard EMTELEM KAREL program connects out to it (clients/karel).
+	robotSrv := robot.NewServer(envInt("EMHUB_ROBOT_PORT", 15021), pg, pg, log)
+	if known, err := pg.LoadRobots(ctx); err == nil {
+		robotSrv.Load(known)
+		log.Info("loaded robots", "robots", len(known))
+	} else {
+		log.Warn("load robots", "err", err)
+	}
+	apiSrv.SetRobots(robotSrv)
+	go func() {
+		if err := robotSrv.Run(ctx); err != nil {
+			log.Error("robot listener", "err", err)
+		}
+	}()
 
 	// keep the query-API hierarchy fresh so auto-discovered EMs appear without
 	// a restart (DB is the source of truth).
@@ -249,7 +269,9 @@ func main() {
 		log.Error("ingest", "err", err)
 	}
 	svc.FlushAll(time.Now().UTC())
+	robotSrv.FlushAll()
 	stop()
+	stopWriter()
 	pg.Wait()
 	log.Info("emhub stopped")
 }

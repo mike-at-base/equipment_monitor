@@ -1,7 +1,8 @@
 import { useEffect, useState } from "react";
 import { Link, useParams } from "react-router-dom";
-import { api, EMSummary, Interval, LiveEM, fmtClock, fmtSince, stateColor, STATE_LABEL, winLabel } from "../api";
+import { api, EMSummary, Interval, LiveEM, RobotRow, fmtClock, fmtSince, stateColor, STATE_LABEL, winLabel } from "../api";
 import { Bars, Gantt, Loading, ErrorBox, REFRESH_MS, usePolledAsync, useNow, useWindow } from "../components/ui";
+import { RobotTile } from "../components/robottile";
 
 // Line view — the SCADA mimic: EM tiles in config order with live state,
 // step, dwell, reason; state gantt of the whole line below.
@@ -11,6 +12,10 @@ export default function Line({ live }: { live: LiveEM[] }) {
   const now = useNow();
   const sum = usePolledAsync(() => api.summary(line, win), [line, win]);
   const comp = usePolledAsync(() => api.lineComposed(line, win), [line, win]);
+  const robots = usePolledAsync(() => api.robots(), [], 3000);
+  const lineRobots = (robots.data ?? []).filter((r) => r.line.toLowerCase() === line.toLowerCase());
+  const robotsAt = (station: string) =>
+    lineRobots.filter((r) => r.station.toLowerCase() === station.toLowerCase());
 
   const lineLive = live.filter((e) => e.line === line);
   const liveByKey: Record<string, LiveEM> = {};
@@ -22,9 +27,15 @@ export default function Line({ live }: { live: LiveEM[] }) {
     else if (e.state === "blocked") liveBlocked++;
   }
 
-  if (sum.err) return <ErrorBox err={sum.err} />;
+  if (sum.err) {
+    // A line only robots have reported on has no EM summary yet.
+    if (!robots.data) return <Loading />;
+    return lineRobots.length ? <RobotStations robots={lineRobots} now={now} /> : <ErrorBox err={sum.err} />;
+  }
   if (!sum.data) return <Loading />;
   const s = sum.data;
+  const emStations = new Set(s.ems.map((e) => e.station.toLowerCase()));
+  const robotOnly = lineRobots.filter((r) => !emStations.has(r.station.toLowerCase()));
 
   return (
     <>
@@ -82,9 +93,11 @@ export default function Line({ live }: { live: LiveEM[] }) {
                 </Link>
               );
             })}
+            {robotsAt(station).map((r) => <RobotTile key={`robot-${r.id}`} r={r} now={now} />)}
           </div>
         </div>
       ))}
+      {robotOnly.length > 0 && <RobotStations robots={robotOnly} now={now} />}
 
       <LineGantt line={line} win={win} from={s.from} to={s.to}
         ems={s.ems.map((e) => ({ station: e.station, label: e.em_label }))} />
@@ -119,6 +132,24 @@ export default function Line({ live }: { live: LiveEM[] }) {
           }))} />
         </div>
       )}
+    </>
+  );
+}
+
+// Stations that only robots have reported on, grouped like the EM stations.
+function RobotStations({ robots, now }: { robots: RobotRow[]; now: number }) {
+  const by = new Map<string, RobotRow[]>();
+  for (const r of robots) by.set(r.station, [...(by.get(r.station) ?? []), r]);
+  return (
+    <>
+      {[...by.entries()].map(([station, rs]) => (
+        <div className="station-group" key={`robots-${station}`}>
+          <div className="station-head"><span className="station-link">{station}</span></div>
+          <div className="grid ems">
+            {rs.map((r) => <RobotTile key={`robot-${r.id}`} r={r} now={now} />)}
+          </div>
+        </div>
+      ))}
     </>
   );
 }

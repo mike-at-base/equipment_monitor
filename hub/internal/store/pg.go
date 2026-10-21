@@ -185,13 +185,6 @@ var migrations = []string{
 	// false, which is right for every row written before the PLC reported it.
 	`ALTER TABLE step_event ADD COLUMN IF NOT EXISTS bypassed BOOL NOT NULL DEFAULT FALSE`,
 	`ALTER TABLE step_event ADD COLUMN IF NOT EXISTS kind SMALLINT NOT NULL DEFAULT 0`,
-	// Robot cycles: which program ran, and what the PLC called it. task_prog is
-	// the authoritative identity; task_no is the PLC's label and may be remapped.
-	`ALTER TABLE cycle ADD COLUMN IF NOT EXISTS task_prog TEXT NOT NULL DEFAULT ''`,
-	`ALTER TABLE cycle ADD COLUMN IF NOT EXISTS task_no INT NOT NULL DEFAULT -1`,
-	// The dispatcher program name, per EM. Blank disables robot cycle detection
-	// entirely -- nothing is inferred until a site says which program dispatches.
-	`ALTER TABLE em ADD COLUMN IF NOT EXISTS dispatcher_prog TEXT NOT NULL DEFAULT ''`,
 }
 
 var indexes = []string{
@@ -206,13 +199,14 @@ var indexes = []string{
 }
 
 type row struct {
-	kind byte // s=state e=step c=cycle m=mode o=operator d=episode
+	kind byte // s=state e=step c=cycle m=mode o=operator d=episode q=queued statement
 	si   model.StateInterval
 	se   model.StepEvent
 	cy   model.Cycle
 	mi   model.ModeInterval
 	oe   model.OperatorEvent
 	de   model.DownEpisode
+	q    func() (string, []any) // kind q: a ready statement (robot rows)
 }
 
 type PG struct {
@@ -338,7 +332,6 @@ type EMRec struct {
 	DisplayName string
 	Confirmed   bool
 	Sequences   []SeqConfig
-	Dispatcher  string // robot only: dispatcher program bounding a task cycle
 }
 
 type StationRec struct {
@@ -412,15 +405,6 @@ func (p *PG) SeqConfigFor(ctx context.Context, emID int) ([]SeqConfig, error) {
 	return out, rows.Err()
 }
 
-// DispatcherFor returns one EM's dispatcher program (for live tracker reload
-// after a UI edit).
-func (p *PG) DispatcherFor(ctx context.Context, emID int) (string, error) {
-	var prog string
-	err := p.pool.QueryRow(ctx,
-		`SELECT dispatcher_prog FROM em WHERE id = $1`, emID).Scan(&prog)
-	return prog, err
-}
-
 // LoadHierarchy returns the enabled line -> station -> EM -> sequence tree
 // from the DB — the sole source of truth (auto-discovered + UI edits).
 func (p *PG) LoadHierarchy(ctx context.Context) ([]LineRec, error) {
@@ -454,7 +438,7 @@ func (p *PG) LoadHierarchy(ctx context.Context) ([]LineRec, error) {
 
 	rows, err := p.pool.Query(ctx, `
 	    SELECT l.name, l.display_name, s.name, s.display_name, COALESCE(p.name,''),
-	           e.id, e.em_label, e.display_name, e.confirmed, e.dispatcher_prog
+	           e.id, e.em_label, e.display_name, e.confirmed
 	    FROM line l
 	    JOIN station s ON s.line_id = l.id
 	    JOIN em e ON e.station_id = s.id
@@ -472,7 +456,7 @@ func (p *PG) LoadHierarchy(ctx context.Context) ([]LineRec, error) {
 		var lineName, lineDisp, stName, stDisp, plcName string
 		var em EMRec
 		if err := rows.Scan(&lineName, &lineDisp, &stName, &stDisp, &plcName,
-			&em.ID, &em.EMLabel, &em.DisplayName, &em.Confirmed, &em.Dispatcher); err != nil {
+			&em.ID, &em.EMLabel, &em.DisplayName, &em.Confirmed); err != nil {
 			return nil, err
 		}
 		em.Sequences = seqByEM[em.ID]
@@ -602,19 +586,25 @@ func (p *PG) Run(ctx context.Context) {
 
 func (p *PG) Wait() { <-p.done }
 
+type stmt struct {
+	sql  string
+	args []any
+}
+
 func (p *PG) flush(rows []row) error {
-	batch := &pgx.Batch{}
+	var stmts []stmt
+	queue := func(sql string, args ...any) { stmts = append(stmts, stmt{sql, args}) }
 	for _, r := range rows {
 		switch r.kind {
 		case 's':
-			batch.Queue(`INSERT INTO state_interval
+			queue(`INSERT INTO state_interval
 			    (start_ts, em_id, end_ts, state, reason_type, reason,
 			     seq_index, step_name, ack_ts)
 			    VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)`,
 				r.si.StartTs, r.si.EMID, r.si.EndTs, r.si.State,
 				r.si.ReasonType, r.si.Reason, r.si.SeqIndex, r.si.StepName, r.si.AckTs)
 		case 'e':
-			batch.Queue(`INSERT INTO step_event
+			queue(`INSERT INTO step_event
 			    (start_ts, em_id, end_ts, seq_index, step_name, step_desc,
 			     duration_ms, was_faulted, branch_taken,
 			     lane, branch_index, scan_count, same_scan, kind, bypassed)
@@ -625,22 +615,24 @@ func (p *PG) flush(rows []row) error {
 				r.se.Lane, r.se.BranchIndex, r.se.ScanCount, r.se.SameScan, r.se.Kind,
 				r.se.Bypassed)
 		case 'c':
-			batch.Queue(`INSERT INTO cycle
+			queue(`INSERT INTO cycle
 			    (start_ts, em_id, end_ts, seq_index, work_end_ts, work_ms,
-			     exchange_ms, total_ms, interrupted, task_prog, task_no)
-			    VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)`,
+			     exchange_ms, total_ms, interrupted)
+			    VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)`,
 				r.cy.StartTs, r.cy.EMID, r.cy.EndTs, r.cy.SeqIndex,
-				r.cy.WorkEndTs, r.cy.WorkMs, r.cy.ExchangeMs, r.cy.TotalMs, r.cy.Interrupted,
-				r.cy.TaskProg, r.cy.TaskNo)
+				r.cy.WorkEndTs, r.cy.WorkMs, r.cy.ExchangeMs, r.cy.TotalMs, r.cy.Interrupted)
 		case 'm':
-			batch.Queue(`INSERT INTO mode_interval (start_ts, em_id, end_ts, flag)
+			queue(`INSERT INTO mode_interval (start_ts, em_id, end_ts, flag)
 			    VALUES ($1,$2,$3,$4)`,
 				r.mi.StartTs, r.mi.EMID, r.mi.EndTs, r.mi.Flag)
 		case 'o':
-			batch.Queue(`INSERT INTO operator_event (ts, em_id, event)
+			queue(`INSERT INTO operator_event (ts, em_id, event)
 			    VALUES ($1,$2,$3)`, r.oe.Ts, r.oe.EMID, r.oe.Event)
+		case 'q':
+			sql, args := r.q()
+			queue(sql, args...)
 		case 'd':
-			batch.Queue(`INSERT INTO down_episode
+			queue(`INSERT INTO down_episode
 			    (start_ts, em_id, end_ts, reason_type, reason, seq_index,
 			     step_name, ack_ts, retries, down_ms)
 			    VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`,
@@ -651,7 +643,31 @@ func (p *PG) flush(rows []row) error {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	return p.pool.SendBatch(ctx, batch).Close()
+	batch := &pgx.Batch{}
+	for _, st := range stmts {
+		batch.Queue(st.sql, st.args...)
+	}
+	err := p.pool.SendBatch(ctx, batch).Close()
+	if err == nil {
+		return nil
+	}
+	// A batch runs as one implicit transaction, so one bad statement rolls back
+	// every good row queued beside it -- a robot insert must never cost a PLC
+	// state interval. Retry them one at a time so only the bad one is lost.
+	failed, first := 0, err
+	for _, st := range stmts {
+		if _, e := p.pool.Exec(ctx, st.sql, st.args...); e != nil {
+			if failed == 0 {
+				first = e
+			}
+			failed++
+		}
+	}
+	if failed > 0 {
+		return fmt.Errorf("%d of %d rows failed after retrying one by one: %w", failed, len(stmts), first)
+	}
+	p.log.Warn("batch failed; every row recovered one by one", "rows", len(stmts), "err", err)
+	return nil
 }
 
 func (p *PG) Close() { p.pool.Close() }

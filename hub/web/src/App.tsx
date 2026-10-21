@@ -11,6 +11,7 @@ import Schedule from "./pages/Schedule";
 import Station from "./pages/Station";
 import LineModel from "./pages/LineModel";
 import Availability from "./pages/Availability";
+import RobotPage from "./pages/Robot";
 import "./theme.css";
 
 // The selected window lives in the URL (?win=8h, ?win=custom:<iso>|<iso>)
@@ -82,7 +83,11 @@ function Shell({ live, connected }: { live: LiveEM[]; connected: boolean }) {
             <Crumbs />
             <span className="spacer" />
             <Link to="/d" className="toplink">Dashboards</Link>
-            <WindowPicker />
+            {/* the robot page zooms to minutes and has its own window controls */}
+            <Routes>
+              <Route path="/robot/*" element={null} />
+              <Route path="*" element={<WindowPicker />} />
+            </Routes>
             <span className={`conn-dot ${connected ? "ok" : ""}`} />
             <span className="conn-label">{connected ? "live" : "reconnecting"}</span>
           </header>
@@ -94,6 +99,7 @@ function Shell({ live, connected }: { live: LiveEM[]; connected: boolean }) {
             <Route path="/line/:line/availability" element={<Availability />} />
             <Route path="/line/:line/station/:station" element={<Station live={live} />} />
             <Route path="/em/:line/:station/:label/*" element={<EMPage />} />
+            <Route path="/robot/:line/:station/:name" element={<RobotPage />} />
             <Route path="/d" element={<DashboardsPage />} />
             <Route path="/d/:slug" element={<DashboardPage />} />
           </Routes>
@@ -130,6 +136,7 @@ function Crumbs() {
       <Route path="/line/:line/availability" element={<NamedCrumb name="Availability" />} />
       <Route path="/line/:line/station/:station" element={<StationCrumb />} />
       <Route path="/em/:line/:station/:label/*" element={<EMCrumb />} />
+      <Route path="/robot/:line/:station/:name" element={<RobotCrumb />} />
       <Route path="/d" element={<NamedTopCrumb name="Dashboards" />} />
       <Route path="/d/:slug" element={<DashCrumb />} />
     </Routes>
@@ -171,6 +178,17 @@ function StationCrumb() {
     <nav className="crumbs">
       <Link to="/">Site</Link><span>/</span>
       <Link to={`/line/${line}`}>{line}</Link><span>/</span><b>{station}</b>
+    </nav>
+  );
+}
+
+function RobotCrumb() {
+  const { line, station, name } = useParams();
+  return (
+    <nav className="crumbs">
+      <Link to="/">Site</Link><span>/</span>
+      <Link to={`/line/${line}`}>{line}</Link><span>/</span>
+      <b>{station} · {name}</b>
     </nav>
   );
 }

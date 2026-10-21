@@ -1,0 +1,29 @@
+# EM Hub robot telemetry inventory -- one row per robot.
+#   robot    the robot's IP address (rows without one are skipped)
+#   line     the line as the hub knows it: CELL1 / CELL2 for the cell stations,
+#            MOD1 / MOD2 for ST12000 / ST13000A / ST13000B (they run on the CELL PLCs)
+#   station  as in the hub, e.g. ST13000B
+#   name     RB01, RB02 -- the same as the PLC EM's label (rb01), so the hub
+#            draws the PLC's steps under the robot's
+#   tags     optional: client tags for EMTELEM,EMTLOG when 3,4 are taken, e.g. 5;6
+robot,line,station,name,tags
+,CELL1,ST10000,RB01,
+,CELL1,ST31000,RB01,
+,CELL1,ST32000,RB01,
+,CELL1,ST34000,RB01,
+,CELL1,ST34000,RB02,
+,CELL1,ST35000,RB01,
+,CELL1,ST36000,RB01,
+,CELL2,ST10000,RB01,
+,CELL2,ST31000,RB01,
+,CELL2,ST32000,RB01,
+,CELL2,ST34000,RB01,
+,CELL2,ST34000,RB02,
+,CELL2,ST35000,RB01,
+,CELL2,ST36000,RB01,
+,MOD1,ST12000,RB01,
+,MOD1,ST13000A,RB01,
+,MOD1,ST13000B,RB01,
+,MOD2,ST12000,RB01,
+,MOD2,ST13000A,RB01,
+,MOD2,ST13000B,RB01,

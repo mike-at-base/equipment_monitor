@@ -30,8 +30,9 @@ RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /emhub ./cmd
 # ---- 3. minimal runtime ----
 FROM gcr.io/distroless/static-debian12:nonroot
 COPY --from=build /emhub /emhub
-# 8062/tcp = SCADA UI + REST/MCP API ; 15020/udp = PLC telemetry ingest
+# 8062/tcp = SCADA UI + REST/MCP API ; 15020/udp = PLC telemetry ; 15021/tcp = robots
 EXPOSE 8062/tcp
 EXPOSE 15020/udp
+EXPOSE 15021/tcp
 ENTRYPOINT ["/emhub"]
 CMD ["-config", "/config.yaml"]

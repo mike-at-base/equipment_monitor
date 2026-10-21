@@ -209,19 +209,6 @@ func (s *Service) SetSequences(emID int, seqs map[int16]tracker.SeqConfig) bool 
 	return false
 }
 
-// SetDispatcher updates one EM's robot dispatcher program live.
-func (s *Service) SetDispatcher(emID int, prog string) bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	for _, t := range s.trackers {
-		if t.EMID() == emID {
-			t.SetDispatcher(prog)
-			return true
-		}
-	}
-	return false
-}
-
 // RemoveEM drops the tracker for emID (after its EM is deleted). If a
 // datagram for it arrives again it simply re-registers.
 func (s *Service) RemoveEM(emID int) {
@@ -271,13 +258,10 @@ func (s *Service) Run(ctx context.Context) error {
 			continue
 		}
 		now := time.Now().UTC()
-		// One socket carries both wires. A robot record leads with an ASCII magic
-		// (see wire.IsRobot), so the sniff is three bytes and the PLC path below is
-		// reached byte-for-byte as before. Robot records are translated into the
-		// same Datagram the tracker already consumes, so nothing downstream forks.
 		// A v7 frame packs records from many EMs into one datagram. Its first
-		// byte is 0x00, which no robot record (ASCII magic) or v4..v6 datagram
-		// (version >= 4) can start with, so the sniff is unambiguous.
+		// byte is 0x00, which no v4..v6 datagram (version >= 4) can start with,
+		// so the sniff is unambiguous. Robots do not use this socket at all:
+		// they connect over TCP to the robot listener (internal/robot).
 		if wire.IsFrame(buf[:n]) {
 			f, ferr := wire.DecodeFrame(buf[:n])
 			if ferr != nil {
@@ -286,26 +270,17 @@ func (s *Service) Run(ctx context.Context) error {
 			}
 			s.frameDiagnostics(f, addr.String(), senders)
 			for _, fd := range f.Records {
-				s.route(fd, nil, addr.IP.String(), now, unknownLogged)
+				s.route(fd, addr.IP.String(), now, unknownLogged)
 			}
 			continue
 		}
 
-		var d *wire.Datagram
-		var rr *wire.RobotRecord
-		if wire.IsRobot(buf[:n]) {
-			rr, err = wire.DecodeRobot(buf[:n])
-			if err == nil {
-				d = rr.ToDatagram()
-			}
-		} else {
-			d, err = wire.Decode(buf[:n])
-		}
+		d, err := wire.Decode(buf[:n])
 		if err != nil {
 			s.log.Debug("bad datagram", "from", addr.IP.String(), "err", err)
 			continue
 		}
-		s.route(d, rr, addr.IP.String(), now, unknownLogged)
+		s.route(d, addr.IP.String(), now, unknownLogged)
 	}
 }
 
@@ -332,7 +307,7 @@ func (s *Service) offlineSweeper(ctx context.Context) {
 // route applies one decoded datagram to its EM, auto-registering the EM on
 // first sight. A v7 frame calls this once per record, so a record from a frame
 // and a v4..v6 datagram for the same EM are indistinguishable from here on.
-func (s *Service) route(d *wire.Datagram, rr *wire.RobotRecord, from string,
+func (s *Service) route(d *wire.Datagram, from string,
 	now time.Time, unknownLogged map[string]bool) {
 	// v4 datagrams self-declare their line. A datagram without a lineName
 	// is a misconfigured FB (lineName input unset) — drop it and say so.
@@ -369,34 +344,7 @@ func (s *Service) route(d *wire.Datagram, rr *wire.RobotRecord, from string,
 		s.log.Warn("missed datagrams (heartbeat self-heals)",
 			"station", d.Station, "em", d.EMLabel, "gap", gap)
 	}
-	// Record types that carry no machine STATE must not reach the classifier:
-	// it would read their zero status bits as a robot that has just stopped.
-	// Only S (state) and X (execution) become Datagrams the tracker applies.
-	if rr != nil {
-		// Robot records that bypass tracker.Ingest still have to be stamped
-		// on the robot's clock, or an operator event and the state interval
-		// it acknowledges would sit on two different timelines.
-		rts := tracker.AdoptTime(d.PLCTime, now)
-		switch rr.Type {
-		case wire.RobotOper:
-			t.RobotOperator(rr.Event, rts)
-		case wire.RobotAlarm:
-			t.RobotAlarm(rr.ErrText, rr.Drops)
-		case wire.RobotKey:
-			// key-press drain is not enabled on the robot side yet
-		default:
-			t.Ingest(d, now)
-			// Task-cycle detection runs off the SAME execution record, after the
-			// step event has been recorded. A robot's unit of work is a task
-			// dispatched by the PLC, which the generic cycle_start_step matching
-			// cannot express -- see tracker.RobotCycle.
-			if rr.Type == wire.RobotExec {
-				t.RobotCycle(int16(rr.TaskNo), rr.Prog, rr.GITask, rts)
-			}
-		}
-	} else {
-		t.Ingest(d, now)
-	}
+	t.Ingest(d, now)
 	s.mu.Unlock()
 }
 

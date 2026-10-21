@@ -1,0 +1,62 @@
+{
+  "prog_version": "2.1.0",
+  "sources": {
+    "EMTELEM": "3a000209cd5745ea",
+    "EMTLOG": "745c9e373787a906",
+    "EMSTART": "a35da008711ab8f5"
+  },
+  "built": {
+    "V8.30": {
+      "prog_version": "2.1.0",
+      "sources": {
+        "EMTELEM": "3a000209cd5745ea",
+        "EMTLOG": "745c9e373787a906",
+        "EMSTART": "a35da008711ab8f5"
+      },
+      "files": {
+        "emtelem.pc": {
+          "bytes": 9927,
+          "sha256": "2e781581a54f3903",
+          "checksum": 37719
+        },
+        "emtlog.pc": {
+          "bytes": 5382,
+          "sha256": "a8477af8e1e8d8ba",
+          "checksum": 61057
+        },
+        "emstart.pc": {
+          "bytes": 608,
+          "sha256": "1be570cdf0682985",
+          "checksum": 46137
+        }
+      },
+      "at": "2026-10-20 19:58"
+    },
+    "V9.40": {
+      "prog_version": "2.1.0",
+      "sources": {
+        "EMTELEM": "3a000209cd5745ea",
+        "EMTLOG": "745c9e373787a906",
+        "EMSTART": "a35da008711ab8f5"
+      },
+      "files": {
+        "emtelem.pc": {
+          "bytes": 9927,
+          "sha256": "536bc53dec0e992d",
+          "checksum": 37719
+        },
+        "emtlog.pc": {
+          "bytes": 5382,
+          "sha256": "a5cce463f79db31d",
+          "checksum": 61057
+        },
+        "emstart.pc": {
+          "bytes": 608,
+          "sha256": "ec957b441982dfe3",
+          "checksum": 46137
+        }
+      },
+      "at": "2026-10-20 19:58"
+    }
+  }
+}

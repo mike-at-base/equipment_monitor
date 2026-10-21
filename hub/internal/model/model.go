@@ -102,16 +102,6 @@ type Cycle struct {
 	ExchangeMs  *int64
 	TotalMs     int64
 	Interrupted bool // down/manual occurred within the cycle
-
-	// Robot cycles. A robot's dispatcher program (typically PNS0001) loops
-	// waiting for a task number from the PLC and calls the matching program, so
-	// a cycle is the span between leaving the dispatcher and returning to it.
-	//
-	// TaskProg is AUTHORITATIVE: it is what actually ran. TaskNo is only what the
-	// PLC called it. Keeping both means remapping a task number on the robot
-	// shows up as two distinct rows instead of silently rewriting history.
-	TaskProg string
-	TaskNo   int
 }
 
 type ModeInterval struct {

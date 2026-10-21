@@ -99,8 +99,6 @@ export type EMConfig = {
   wire_version: number;
   sequences: SeqConfig[];
   observed: { seq_index: number; steps: string[] }[];
-  /** Robot: dispatcher program bounding a task cycle. Empty = detection off. */
-  dispatcher_prog?: string;
 };
 
 export type LineSummary = {
@@ -255,50 +253,6 @@ export type CycleRow = {
   exchange_ms?: number;
   total_ms: number;
   interrupted: boolean;
-  /** Robot: the program that ran this cycle. Ground truth for identity. */
-  task_prog?: string;
-  /** Robot: the PLC's task number on the group input. A label, not identity. */
-  task_no?: number;
-  /** Robot: of total_ms, how much was spent in motion. */
-  moving_ms?: number;
-};
-
-/** One robot task program's behaviour over the window. */
-export type TaskStats = {
-  task_prog: string;
-  task_nos: number[];
-  count: number;
-  interrupted: number;
-  avg_ms?: number;
-  p50_ms?: number;
-  p90_ms?: number;
-  min_ms?: number;
-  max_ms?: number;
-  total_ms: number;
-  moving_ms: number;
-  last_ts: string;
-};
-
-export type TasksResp = {
-  from: string;
-  to: string;
-  /** Program whose exit/return bounds a cycle. Empty = not a robot / not set. */
-  dispatcher: string;
-  tasks: TaskStats[];
-  window_ms: number;
-  /** Time inside a task. window_ms - busy_ms is NOT all waste. */
-  busy_ms: number;
-  moving_ms: number;
-  /** False when this EM does not report motion at all (e.g. a PLC EM). */
-  has_motion: boolean;
-  /** Median wait in the dispatcher between tasks. */
-  gap_p50_ms?: number;
-};
-
-export type TaskDriftResp = {
-  bucket: string;
-  series: { task_prog: string;
-            points: { bucket_ts: string; count: number; p50_ms?: number }[] }[];
 };
 
 export type EpisodeRow = {
@@ -534,6 +488,95 @@ export type DashboardMeta = {
 
 export type Dashboard = DashboardMeta & { spec: DashboardSpec };
 
+// ── robots (FANUC controllers running EMTELEM) ───────────────────────────
+// Robots are their own device type, not EMs: their states are the robot's
+// (running / waiting / held / paused / idle / down / manual / offline).
+
+export type RobotInfo = {
+  id: number; line: string; station: string; name: string; display_name: string;
+  confirmed: boolean; model: string; software: string; host: string; prog_version: string;
+};
+
+export type RobotTask = {
+  no: number; name: string;
+  programs: string[];   // the call stack, bottom-up
+  since: string[];      // when each frame was entered
+  line: number; line_text?: string;
+  dwell?: { prog: string; line: number; text?: string; since: string };
+};
+
+export type RobotLive = {
+  id: number; line: string; station: string; name: string;
+  online: boolean; last_seen: string;
+  state: string; reason_type?: string; reason?: string; since: string; available: boolean;
+  mode?: string; override: number; moving: boolean; plc_hold: boolean;
+  tp_enabled: boolean; step_mode: boolean;
+  uo: number; ui: number; safety: number; uo_on: string; ui_on: string; safety_on: string;
+  tasks: RobotTask[];
+  controller: { role: string; prog_version: string; model: string; software: string; host: string };
+  controller_name?: string;
+  clock_offset_s?: number;   // hub time minus the robot's wall clock
+  alarm_drops: number; seq_gaps: number;
+  last_log_read?: string; last_log_new: number;
+  recent_alarms: string[];
+};
+
+export type RobotRow = RobotInfo & { live: RobotLive };
+
+export type RobotStateRow = {
+  start: string; end: string | null; ms: number;
+  state: string; reason_type?: string; reason?: string;
+};
+export type RobotFrame = {
+  start: string; end: string | null; ms: number;
+  task_no: number; task: string; depth: number; prog: string;
+};
+export type RobotDwell = {
+  start: string; end: string | null; ms: number;
+  task_no: number; prog: string; line: number; text?: string;
+  state?: string;   // the robot state it mostly sat in
+};
+export type RobotSample = {
+  ts: string; mode: number; uo: number; ui: number; safety: number; ovrd: number; flags: number;
+};
+export type RobotLog = {
+  ts: string; source: "alarm" | "logbook"; section?: string; code?: string;
+  severity?: string; text: string; cause?: string; prog?: string; robot_time?: string;
+};
+export type PLCStepRow = {
+  start: string; end: string; step: string; description?: string; ms: number; faulted?: boolean;
+};
+export type HeldLine = {
+  prog: string; line: number; text?: string; total_ms: number; count: number;
+  longest_ms: number; state: string; longest_start: string;
+};
+export type RobotSummary = {
+  window_ms: number; state_ms: Record<string, number>;
+  state_pct: Record<string, number>;   // share of the window; "no_data" = no row at all
+  reported_ms: number; no_data_ms: number;
+  available_ms: number; available_pct?: number;   // of reported time
+  finished: { depth: number; total: number; by_prog: { prog: string; count: number }[] };
+  held: HeldLine[]; longest?: HeldLine;
+};
+export type RobotTimeline = {
+  robot: RobotInfo; from: string; to: string;
+  uo_names: string[]; ui_names: string[]; safety_names: string[];
+  states: RobotStateRow[]; frames: RobotFrame[]; dwells: RobotDwell[];
+  samples: RobotSample[]; logs: RobotLog[]; summary: RobotSummary;
+  live?: RobotLive;
+  paired_em?: { line: string; station: string; em_label: string; skew_ms?: number;
+                steps: PLCStepRow[] };
+};
+export type RobotListing = {
+  name: string; modified: string; fetched_at: string;
+  lines: { no: number; text: string }[];
+  calls: { line: number; callee: string }[];
+  raw: string[];
+};
+
+const robotPath = (l: string, s: string, n: string) =>
+  `/api/v2/robots/${encodeURIComponent(l)}/${encodeURIComponent(s)}/${encodeURIComponent(n)}`;
+
 // A window is either a named preset ("today", "8h", "prod") or a custom
 // absolute range encoded as "custom:<fromISO>|<toISO>". winQuery turns
 // either into the query string the API expects — the server has always
@@ -575,11 +618,6 @@ export function winQuery(win: string): string {
   return `window=${encodeURIComponent(win)}`;
 }
 
-/** Optional ?task= scope for the cycle endpoints (blank = all tasks). */
-function taskQuery(task: string): string {
-  return task ? `&task=${encodeURIComponent(task)}` : "";
-}
-
 async function get<T>(path: string): Promise<T> {
   const r = await fetch(path);
   if (!r.ok) throw new Error(`${r.status} ${await r.text()}`);
@@ -612,7 +650,7 @@ export const api = {
     get<StepsPage>(`/api/v2/ems/${l}/${s}/${e}/steps?${winQuery(win)}&limit=${limit}&offset=${offset}`),
   /** Steps belonging to ONE cycle. by=end because a cycle's bounds are record
    *  ends; selecting by start drops the first step and pulls in the next
-   *  cycle's dispatcher wait. */
+   *  cycle's first wait. */
   stepsRange: (l: string, s: string, e: string, from: string, to: string) =>
     get<StepsPage>(`/api/v2/ems/${l}/${s}/${e}/steps?from=${encodeURIComponent(from)}` +
       `&to=${encodeURIComponent(to)}&limit=500&offset=0&by=end`),
@@ -624,20 +662,15 @@ export const api = {
     get<StepDetail>(`/api/v2/ems/${l}/${s}/${e}/stepdetail?${winQuery(win)}` +
       `&step=${encodeURIComponent(step)}&seq=${seq}&bucket=${bucket}`),
   cycleDetail: (l: string, s: string, e: string, win: string,
-                metric = "total", bucket = "auto", task = "") =>
+                metric = "total", bucket = "auto") =>
     get<CycleDetail>(`/api/v2/ems/${l}/${s}/${e}/cycledetail?${winQuery(win)}` +
-      `&metric=${metric}&bucket=${bucket}${taskQuery(task)}`),
-  cycles: (l: string, s: string, e: string, win: string, task = "") =>
+      `&metric=${metric}&bucket=${bucket}`),
+  cycles: (l: string, s: string, e: string, win: string) =>
     get<{ stats: CycleStats; cycles: CycleRow[] }>(
-      `/api/v2/ems/${l}/${s}/${e}/cycles?${winQuery(win)}${taskQuery(task)}`),
-  throughput: (l: string, s: string, e: string, win: string, bucket: string, task = "") =>
+      `/api/v2/ems/${l}/${s}/${e}/cycles?${winQuery(win)}`),
+  throughput: (l: string, s: string, e: string, win: string, bucket: string) =>
     get<{ bucket: string; buckets: ThroughputBucket[] }>(
-      `/api/v2/ems/${l}/${s}/${e}/throughput?${winQuery(win)}&bucket=${bucket}${taskQuery(task)}`),
-  tasks: (l: string, s: string, e: string, win: string) =>
-    get<TasksResp>(`/api/v2/ems/${l}/${s}/${e}/tasks?${winQuery(win)}`),
-  taskDrift: (l: string, s: string, e: string, win: string, bucket = "auto") =>
-    get<TaskDriftResp>(
-      `/api/v2/ems/${l}/${s}/${e}/taskdrift?${winQuery(win)}&bucket=${bucket}`),
+      `/api/v2/ems/${l}/${s}/${e}/throughput?${winQuery(win)}&bucket=${bucket}`),
   downs: (l: string, s: string, e: string, win: string) =>
     get<{ from: string; to: string; episodes: EpisodeRow[]; raw_downs: DownRow[];
           top_reasons: ReasonAgg[]; flow_reasons: FlowReasonAgg[];
@@ -651,8 +684,7 @@ export const api = {
   emConfig: (l: string, s: string, e: string) =>
     get<EMConfig>(`/api/v2/ems/${l}/${s}/${e}/config`),
   saveEMConfig: (l: string, s: string, e: string,
-    body: { display_name: string; confirmed: boolean; sequences: SeqConfig[];
-            dispatcher_prog?: string }) =>
+    body: { display_name: string; confirmed: boolean; sequences: SeqConfig[] }) =>
     put<{ ok: boolean }>(`/api/v2/ems/${l}/${s}/${e}/config`, body),
   deleteEM: (l: string, s: string, e: string) => del(`/api/v2/ems/${l}/${s}/${e}`),
   getSchedule: (line: string) =>
@@ -698,6 +730,18 @@ export const api = {
       `/api/v2/dashboards/${encodeURIComponent(slug)}`, { name, author, spec }),
   deleteDashboard: (slug: string) =>
     del(`/api/v2/dashboards/${encodeURIComponent(slug)}`),
+  robots: () => get<RobotRow[]>("/api/v2/robots"),
+  robot: (l: string, s: string, n: string) =>
+    get<{ robot: RobotRow; uo_names: string[]; ui_names: string[]; safety_names: string[] }>(
+      robotPath(l, s, n)),
+  robotTimeline: (l: string, s: string, n: string, from: string, to: string) =>
+    get<RobotTimeline>(`${robotPath(l, s, n)}/timeline?from=${encodeURIComponent(from)}` +
+      `&to=${encodeURIComponent(to)}`),
+  robotProgram: (l: string, s: string, n: string, prog: string) =>
+    get<RobotListing>(`${robotPath(l, s, n)}/programs/${encodeURIComponent(prog)}`),
+  saveRobotConfig: (l: string, s: string, n: string,
+    body: { display_name: string; confirmed: boolean }) =>
+    put<{ ok: boolean }>(`${robotPath(l, s, n)}/config`, body),
 };
 
 // SSE live stream with polling fallback

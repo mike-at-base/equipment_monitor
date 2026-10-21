@@ -19,7 +19,6 @@ package api
 import (
 	"context"
 	"encoding/json"
-	"fmt"
 	"net/http"
 	"os"
 	"sort"
@@ -74,6 +73,7 @@ type Server struct {
 	onConfig func(emID int) // reload tracker + hierarchy after a config save
 	onDelete func(emID int) // remove tracker + rows + refresh after a delete
 	tz       *time.Location
+	robots   RobotSource // live robot telemetry; nil until SetRobots
 }
 
 // SetLines swaps the hierarchy (called by the background refresh so
@@ -123,8 +123,6 @@ func (s *Server) Register(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/v2/ems/{line}/{station}/{label}/cycles", s.handleCycles)
 	mux.HandleFunc("GET /api/v2/ems/{line}/{station}/{label}/cycledetail", s.handleCycleDetail)
 	mux.HandleFunc("GET /api/v2/ems/{line}/{station}/{label}/throughput", s.handleThroughput)
-	mux.HandleFunc("GET /api/v2/ems/{line}/{station}/{label}/tasks", s.handleTasks)
-	mux.HandleFunc("GET /api/v2/ems/{line}/{station}/{label}/taskdrift", s.handleTaskDrift)
 	mux.HandleFunc("GET /api/v2/ems/{line}/{station}/{label}/downs", s.handleDowns)
 	mux.HandleFunc("GET /api/v2/ems/{line}/{station}/{label}/debug", s.handleDebug)
 	mux.HandleFunc("GET /api/v2/ems/{line}/{station}/{label}/config", s.handleGetConfig)
@@ -144,6 +142,7 @@ func (s *Server) Register(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/v2/dashboards/{slug}", s.handleGetDashboard)
 	mux.HandleFunc("PUT /api/v2/dashboards/{slug}", s.handleSaveDashboard)
 	mux.HandleFunc("DELETE /api/v2/dashboards/{slug}", s.handleDeleteDashboard)
+	s.registerRobots(mux)
 }
 
 // handleHierarchy returns the full line -> station -> em tree (with display
@@ -601,10 +600,8 @@ type CycleSpread struct {
 	MaxMs float64 `json:"max_ms"`
 }
 
-func (s *Server) cycleSpread(ctx context.Context, emID int, from, to time.Time,
-	task string) ([]CycleSpread, error) {
+func (s *Server) cycleSpread(ctx context.Context, emID int, from, to time.Time) ([]CycleSpread, error) {
 	out := []CycleSpread{}
-	tf, ta := taskFilter(task, 4)
 	for _, name := range []string{"total", "work", "exchange"} {
 		col := cycleMetrics[name]
 		var v CycleSpread
@@ -620,8 +617,8 @@ func (s *Server) cycleSpread(ctx context.Context, emID int, from, to time.Time,
 		           max(`+col+`)::float8
 		    FROM cycle
 		    WHERE em_id=$1 AND start_ts >= $2 AND start_ts < $3
-		      AND `+col+` IS NOT NULL`+tf,
-			append([]any{emID, from, to}, ta...)...).
+		      AND `+col+` IS NOT NULL`,
+			emID, from, to).
 			Scan(&v.Count, &mn, &p05, &p25, &p50, &p75, &p95, &mx)
 		if err != nil {
 			return nil, err
@@ -637,18 +634,16 @@ func (s *Server) cycleSpread(ctx context.Context, emID int, from, to time.Time,
 }
 
 func (s *Server) cycleHistogram(ctx context.Context, emID int, from, to time.Time,
-	metric, task string) (DurationHistogram, error) {
+	metric string) (DurationHistogram, error) {
 	col := cycleMetrics[metric]
-	tf, ta := taskFilter(task, 4)
-	tf7, ta7 := taskFilter(task, 7)
 	h := DurationHistogram{Bins: make([]int, stepHistogramBins)}
 	var lo, hi *float64
 	err := s.pool.QueryRow(ctx, `
 	    SELECT min(`+col+`)::float8,
 	           percentile_cont(0.95) WITHIN GROUP (ORDER BY `+col+`)
 	    FROM cycle WHERE em_id=$1 AND start_ts >= $2 AND start_ts < $3
-	      AND `+col+` IS NOT NULL`+tf,
-		append([]any{emID, from, to}, ta...)...).Scan(&lo, &hi)
+	      AND `+col+` IS NOT NULL`,
+		emID, from, to).Scan(&lo, &hi)
 	if err != nil || lo == nil || hi == nil {
 		return h, err
 	}
@@ -661,9 +656,9 @@ func (s *Server) cycleHistogram(ctx context.Context, emID int, from, to time.Tim
 	rows, err := s.pool.Query(ctx, `
 	    SELECT width_bucket(`+col+`::float8, $4, $5, $6) AS bin, count(*)::int
 	    FROM cycle WHERE em_id=$1 AND start_ts >= $2 AND start_ts < $3
-	      AND `+col+` IS NOT NULL`+tf7+`
+	      AND `+col+` IS NOT NULL
 	    GROUP BY bin ORDER BY bin`,
-		append([]any{emID, from, to, h.LoMs, h.HiMs, stepHistogramBins}, ta7...)...)
+		emID, from, to, h.LoMs, h.HiMs, stepHistogramBins)
 	if err != nil {
 		return h, err
 	}
@@ -686,9 +681,8 @@ func (s *Server) cycleHistogram(ctx context.Context, emID int, from, to time.Tim
 }
 
 func (s *Server) cycleDrift(ctx context.Context, emID int, from, to time.Time,
-	bucket time.Duration, metric, task string) ([]DriftPoint, error) {
+	bucket time.Duration, metric string) ([]DriftPoint, error) {
 	col := cycleMetrics[metric]
-	tf, ta := taskFilter(task, 5)
 	rows, err := s.pool.Query(ctx, `
 	    SELECT to_timestamp(floor(extract(epoch FROM start_ts) / $4) * $4) AS bucket_ts,
 	           count(*)::int,
@@ -697,9 +691,9 @@ func (s *Server) cycleDrift(ctx context.Context, emID int, from, to time.Time,
 	           percentile_cont(0.75) WITHIN GROUP (ORDER BY `+col+`),
 	           percentile_cont(0.95) WITHIN GROUP (ORDER BY `+col+`)
 	    FROM cycle WHERE em_id=$1 AND start_ts >= $2 AND start_ts < $3
-	      AND `+col+` IS NOT NULL`+tf+`
+	      AND `+col+` IS NOT NULL
 	    GROUP BY 1 ORDER BY 1`,
-		append([]any{emID, from, to, int(bucket.Seconds())}, ta...)...)
+		emID, from, to, int(bucket.Seconds()))
 	if err != nil {
 		return nil, err
 	}
@@ -729,23 +723,8 @@ type CycleStats struct {
 	PerHour     *float64 `json:"per_hour,omitempty"`
 }
 
-// taskFilter scopes a cycle query to one robot task program.
-//
-// Blending programs into one distribution describes none of them: a robot
-// running TASK5 at 4 s and TASK12 at 7 s produces a bimodal histogram whose p50
-// is a number no cycle ever took. Every cycle view therefore takes an optional
-// task, and n is the next free placeholder number in the caller's query.
-func taskFilter(task string, n int) (string, []any) {
-	if task == "" {
-		return "", nil
-	}
-	return fmt.Sprintf(" AND task_prog = $%d", n), []any{task}
-}
-
-func (s *Server) cycleStats(ctx context.Context, ids []int, from, to time.Time,
-	task string) (CycleStats, error) {
+func (s *Server) cycleStats(ctx context.Context, ids []int, from, to time.Time) (CycleStats, error) {
 	var cs CycleStats
-	tf, ta := taskFilter(task, 4)
 	err := s.pool.QueryRow(ctx, `
 	    SELECT count(*),
 	           count(*) FILTER (WHERE interrupted),
@@ -755,8 +734,8 @@ func (s *Server) cycleStats(ctx context.Context, ids []int, from, to time.Time,
 	           percentile_cont(0.9) WITHIN GROUP (ORDER BY total_ms),
 	           avg(work_ms), avg(exchange_ms)
 	    FROM cycle
-	    WHERE em_id = ANY($1) AND start_ts >= $2 AND start_ts < $3`+tf,
-		append([]any{ids, from, to}, ta...)...).Scan(&cs.Count, &cs.Interrupted, &cs.AvgMs,
+	    WHERE em_id = ANY($1) AND start_ts >= $2 AND start_ts < $3`,
+		ids, from, to).Scan(&cs.Count, &cs.Interrupted, &cs.AvgMs,
 		&cs.P10Ms, &cs.P50Ms, &cs.P90Ms, &cs.WorkAvgMs, &cs.ExchAvgMs)
 	if err != nil {
 		return cs, err
@@ -876,14 +855,13 @@ func autoFlowBucket(from, to time.Time) (string, time.Duration) {
 
 // cycleThroughput counts completed cycles per fixed-width time bucket.
 func (s *Server) cycleThroughput(ctx context.Context, ids []int, from, to time.Time,
-	bucket time.Duration, task string) ([]ThroughputBucket, error) {
-	tf, ta := taskFilter(task, 5)
+	bucket time.Duration) ([]ThroughputBucket, error) {
 	rows, err := s.pool.Query(ctx, `
 	    SELECT time_bucket(make_interval(secs => $4), start_ts) AS b, count(*)
 	    FROM cycle
-	    WHERE em_id = ANY($1) AND start_ts >= $2 AND start_ts < $3`+tf+`
+	    WHERE em_id = ANY($1) AND start_ts >= $2 AND start_ts < $3
 	    GROUP BY b ORDER BY b`,
-		append([]any{ids, from, to, bucket.Seconds()}, ta...)...)
+		ids, from, to, bucket.Seconds())
 	if err != nil {
 		return nil, err
 	}
