@@ -23,7 +23,7 @@ import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 PROGRAMS = ["EMTELEM", "EMTLOG", "EMSTART"]
-# R-30iB V8.30 is the CELL robots (CELLSTACKB); V9.x is R-30iB Plus. ktrans
+# The plant's robots (CELL included) are V9.40; V8.30 covers older R-30iB. ktrans
 # for V9.10, V9.30 and V9.40 produces byte-identical p-code for these
 # programs (checked 10/20), so the V9.40 build serves every V9.x controller.
 SERIES = ["V8.30", "V9.40"]

@@ -231,8 +231,8 @@ hub without a controller.
 [`DEPLOY.md`](DEPLOY.md). Requires **R648 User Socket Messaging** and **R632
 KAREL**. In order, per robot:
 
-1. **Preflight** — FTP banner → software series → which build (`build/V8.30`
-   for R-30iB V8.3x, the CELL robots; `build/V9.40` for any V9.x); options from
+1. **Preflight** — FTP banner → software series → which build (`build/V9.40`
+   for any V9.x, the CELL robots included; `build/V8.30` for an older V8.3x); options from
    `summary.dg`; the web KCL answers.
 2. **Stop** a running EMTELEM: `cfg_stop` over KCL (2.0 had none: its
    `cfg_f_stop` flag on the pendant, which the script waits for).

@@ -99,8 +99,8 @@ flag (F[100]) to be set ON on the pendant once, and waits.
 ## For controls engineers
 
 - Source: `EMTELEM.KL`, `EMTLOG.KL`, `EMSTART.KL`. After a change run
-  `python build.py` (needs WinOLPC ktrans): it builds `build/V8.30` (R-30iB,
-  the CELL robots) and `build/V9.40` (any R-30iB Plus V9.x) and records
+  `python build.py` (needs WinOLPC ktrans): it builds `build/V9.40` (any V9.x
+  controller, the CELL robots included) and `build/V8.30` (older R-30iB) and records
   ktrans's checksums in `build/manifest.json`; `deploy.py` checks the
   controller reports the same checksums after a load. Commit `build/`.
 - The remote stop is `SET VAR [EMTELEM]cfg_stop = TRUE` through the web KCL,
