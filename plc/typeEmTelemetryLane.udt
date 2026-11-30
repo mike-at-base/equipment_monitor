@@ -1,0 +1,26 @@
+TYPE "typeEmTelemetryLane"
+TITLE = One simultaneous lane's live step, as it goes on the wire
+//
+// Size: 270 bytes.  No LDT here, so 2-byte alignment is enough and the length
+// only has to stay even.
+//
+// Deliberately carries NO step description.  Descriptions are static per step
+// and arrive with every journal record (fromStepDescription), so the collector
+// builds a step -> description catalog instead of paying 202 bytes per lane for
+// them every time.  waitingOn gets that budget because a live wait reason is
+// the one thing that cannot be reconstructed after the fact.
+//
+VERSION : 0.1
+   STRUCT
+      activeTime : Time;                  // 0   dwell in this lane's step
+      flags : Word;                       // 4   bit0 faulted, bit1 stepMode,
+                                          //     bit2 occupied - the lane holds
+                                          //     real work rather than a cleared
+                                          //     or final sentinel step
+      "step" : String[60];                // 6
+      waitingOn : String[200];            // 68  failing permissives of THIS
+                                          //     lane's step once it has dwelt
+                                          //     past dwellCaptureDelay
+   END_STRUCT;
+
+END_TYPE

@@ -1,0 +1,42 @@
+TYPE "typeEmTelemetryLaneDigest"
+TITLE = Per-lane live step digest datagram (wire v6, msgType 4)
+//
+// The EquipmentModule rework lets several steps be active at once:
+// stepControl[seq].step[0..SEQUENCE_MAX_SIMULTANEOUS_STEPS], lane 0 being the
+// main lane that forks and joins.  The state snapshot (msgType 1/2) reports
+// lane 0 only - it is the v5 layout, unchanged, so a mixed fleet keeps working.
+// This datagram carries the other lanes.
+//
+// Sent on any lane change AND on every heartbeat.  The heartbeat copy is what
+// makes lane state self-healing: journal records alone would leave the
+// collector's picture permanently wrong after a single lost datagram, whereas
+// this resyncs it within one heartbeat.
+//
+// Serialized size: 104 + 4*270 = 1184 bytes (under the 1472-byte TUSEND UDP cap).
+//
+// NO step description here, on purpose.  Descriptions are static per step and
+// arrive with every journal record (fromStepDescription), so the collector
+// builds a step -> description catalog instead of paying 202 bytes per lane for
+// them.  waitingOn gets that budget instead, because a live wait reason is the
+// one thing that cannot be reconstructed after the fact.
+//
+VERSION : 0.1
+   STRUCT
+      "version" : USInt := 6;             // 0   wire format version
+      msgType : USInt := 4;               // 1   4 = lane digest
+      laneCount : USInt;                  // 2   lanes actually populated
+      reserved1 : USInt;                  // 3   pad
+      seq : UDInt;                        // 4   per-EM datagram counter (shared)
+      plcTime : LDT;                       // 8
+      stationName : String[32];           // 16
+      emLabel : String[16];               // 50
+      lineName : String[32];              // 68
+      activeSequence : Int;               // 102 header ends at 104, matching
+                                          //     typeEmTelemetryJournal exactly
+      // Fixed at 4 lanes on the wire even if SEQUENCE_MAX_SIMULTANEOUS_STEPS
+      // changes: the datagram layout is a byte contract, so the FB clamps to
+      // what fits and reports laneCount rather than silently resizing it.
+      lane : Array[0..3] of "typeEmTelemetryLane";   // 104, 270 bytes each
+   END_STRUCT;
+
+END_TYPE

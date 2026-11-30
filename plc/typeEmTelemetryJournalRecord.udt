@@ -1,0 +1,43 @@
+TYPE "typeEmTelemetryJournalRecord"
+TITLE = One completed step execution, as it goes on the wire
+//
+// Wire mirror of the library's "typeStepJournalRecord".  Deliberately a
+// SEPARATE declaration rather than reusing the library type directly: the
+// library type belongs to the controls team and may gain members at any time,
+// and the wire layout is a byte contract with the collector.  The telemetry FB
+// copies field by field, so a library change surfaces as a compile error here
+// instead of silently shifting every offset on the wire.
+//
+// Size: 352 bytes.  plcTime sits at record offset 8 and the record length is a
+// multiple of 8, so with a 104-byte batch header every record's LDT lands
+// 8-byte aligned and Serialize inserts no padding.  KEEP IT THAT WAY.
+//
+VERSION : 0.1
+   STRUCT
+      writeIndex : UDInt;                 // 0   monotonic per sequence; the
+                                          //     collector detects lost records
+                                          //     from gaps in this
+      scanCount : UDInt;                  // 4   records sharing a value
+                                          //     happened in the SAME PLC scan
+      plcTime : LDT;                       // 8   ns since 1970-01-01 UTC
+      activeTime : Time;                  // 16  dwell in fromStep (ms); 0 when
+                                          //     the step was entered and left
+                                          //     within one scan
+      flags : Word;                       // 20  bit0 faulted, bit1 stepMode,
+                                          //     bit2 sameScan, bit3 retry,
+                                          //     bit4 timeout
+      kind : USInt;                       // 22  1 transition, 2 fork,
+                                          //     3 join, 4 forced
+      lane : USInt;                       // 23  simultaneous-step index,
+                                          //     0 = main lane
+      seqIndex : USInt;                   // 24  sequence number
+      branchIndex : SInt;                 // 25  branch that satisfied;
+                                          //     -1 = none (forced/retry)
+      fromStep : String[60];              // 26  step being left
+      toStep : String[60];                // 88  step being entered
+      fromStepDescription : String[200];  // 150 description of fromStep, so one
+                                          //     record alone is a complete
+                                          //     step-history row
+   END_STRUCT;
+
+END_TYPE

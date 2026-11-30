@@ -1,0 +1,42 @@
+TYPE "typeEmTelemetryJournal"
+TITLE = Step journal batch datagram (wire v6, msgType 3)
+//
+// Carries step hand-offs drained from the PLC's step journal.  This is the
+// datagram that makes same-scan steps observable at all: the state snapshot
+// (msgType 1/2) is sampled at end of scan and by then a step that was entered
+// and left inside one scan is simply gone.
+//
+// Serialized size: 104 + 3*352 = 1160 bytes.
+//
+// WHY ONLY THREE RECORDS: TUSEND caps a UDP datagram at 1472 bytes of user
+// data, so four records (1512) will not fit.  A longer cascade becomes several
+// datagrams; the send queue and the writeIndex sequence make that invisible to
+// the collector.
+//
+// The 104-byte header is byte-identical to "typeEmTelemetryLaneDigest" so the
+// collector parses the header once and dispatches on msgType.
+//
+VERSION : 0.1
+   STRUCT
+      // NOTE: "version" must stay quoted - VERSION is a TIA keyword (it is the
+      // block attribute above).  Same reason as in typeEquipmentModuleTelemetry.
+      "version" : USInt := 6;             // 0   wire format version
+      msgType : USInt := 3;               // 1   3 = step journal batch
+      recordCount : USInt;                // 2   records actually filled, 0..3;
+                                          //     trailing records are stale and
+                                          //     MUST be ignored
+      reserved1 : USInt;                  // 3   pad, keeps seq 4-aligned
+      seq : UDInt;                        // 4   per-EM datagram counter, the
+                                          //     SAME counter msgType 1/2 uses,
+                                          //     so gap detection spans all types
+      plcTime : LDT;                       // 8   when the batch was sent (each
+                                          //     record carries its own time)
+      stationName : String[32];           // 16
+      emLabel : String[16];               // 50
+      lineName : String[32];              // 68  collector routes on this
+      activeSequence : Int;               // 102 pads the header to 104 so every
+                                          //     record's LDT stays 8-aligned
+      record : Array[0..2] of "typeEmTelemetryJournalRecord";  // 104
+   END_STRUCT;
+
+END_TYPE

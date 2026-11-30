@@ -1,18 +1,34 @@
-FUNCTION_BLOCK "EquipmentModuleTelemetry"
+﻿FUNCTION_BLOCK "EquipmentModuleTelemetry"
 TITLE = EM telemetry publisher (UDP push to equipment-monitor collector)
 { S7_Optimized_Access := 'TRUE' }
 VERSION : 0.1
 //
-// Drop-in per equipment module.  Pushes one small UDP datagram
-// (typeEquipmentModuleTelemetry, 1108 bytes) to the collector whenever any
-// monitored EM value changes, plus a heartbeat snapshot every
-// heartbeatInterval.  Change detection runs every scan, so transitions
-// faster than the OPC UA sampling interval are never lost; a 16-deep send
-// queue absorbs bursts of changes on consecutive scans while TUSEND is busy.
+// Drop-in per equipment module.  Pushes small UDP datagrams to the collector
+// whenever anything changes, plus a heartbeat snapshot every
+// heartbeatInterval.  Three datagram types share one send queue:
 //
-// Call AFTER the EquipmentModule FB in the same OB so the snapshot sees
-// the freshest scan data.  Give every instance on a CPU a unique
-// connectionId and localPort.
+//   msgType 1/2  state snapshot / heartbeat  "typeEquipmentModuleTelemetry"
+//                EM state plus LANE 0's step.  Byte-identical to wire v5, so a
+//                collector upgrade does not break a v5 CPU and vice versa.
+//   msgType 3    step journal batch          "typeEmTelemetryJournal"
+//                completed step hand-offs drained from the PLC step journal.
+//   msgType 4    lane digest                 "typeEmTelemetryLaneDigest"
+//                the current step of every simultaneous lane.
+//
+// WHY THE JOURNAL EXISTS.  The EquipmentModule rework runs many
+// StepEquipmentModule instances per scan in call order, so a hand-off can
+// cascade through several steps within ONE scan.  At end of scan
+// stepControl.step[lane].status.step holds only the LAST step of that cascade -
+// every step in between is unobservable to anything that samples the interface,
+// this FB included.  So the step blocks record each hand-off as it happens and
+// this FB drains that record stream.  Sampling gives live state; the journal
+// gives history.  Neither substitutes for the other.
+//
+// CALL ORDER MATTERS: call this AFTER the sequence/step blocks, not just after
+// the EquipmentModule FB.  The step blocks write the journal, so calling before
+// them delays every record by a scan and breaks the same-scan dwellReason
+// resolution below.  Give every instance on a CPU a unique connectionId and
+// localPort.
 //
    VAR_INPUT
       enable : Bool := TRUE;
@@ -36,9 +52,15 @@ VERSION : 0.1
 
    VAR_OUTPUT
       connected : Bool;
-      queueDrops : UDInt;               // events dropped because queue was full
+      queueDrops : UDInt;               // datagrams dropped because queue was full
       sendErrors : UDInt;
       lastError : Word;                 // last TCON/TUSEND STATUS on error
+      journalDrops : UDInt;             // step records overwritten in the PLC
+                                        // journal before this FB could read
+                                        // them.  Non-zero means the ring
+                                        // (SEQUENCE_MAX_STEP_JOURNAL_RECORDS) is
+                                        // too shallow, or the send path is not
+                                        // keeping up with step throughput.
    END_VAR
 
    VAR_IN_OUT
@@ -60,31 +82,46 @@ VERSION : 0.1
       statSeq : UDInt;
       statSnapshot : "typeEquipmentModuleTelemetry";
       statLastSent : "typeEquipmentModuleTelemetry";
-      statQueue : Array[0..15] of "typeEquipmentModuleTelemetry"; // depth 16 (see MOD 16 below)
+      statJournalBatch : "typeEmTelemetryJournal";
+      statLaneDigest : "typeEmTelemetryLaneDigest";
+      statLastLaneDigest : "typeEmTelemetryLaneDigest";
+      // ONE queue of already-serialized datagrams, not one queue per type.
+      // Serializing at enqueue instead of at drain is what lets three
+      // differently-shaped datagrams share a single ring and a single TUSEND
+      // path; SCL has no union, so queueing the structs themselves would need
+      // a queue per type and an arbiter between them.
+      statQueue : Array[0..15] of STRUCT
+         len : UDInt;
+         data : Array[0..1471] of Byte;   // TUSEND's UDP maximum
+      END_STRUCT;
       statQueueHead : Int;              // next write slot
       statQueueTail : Int;              // next read slot
       statQueueCount : Int;
-      statTxPayload : "typeEquipmentModuleTelemetry";
-      // MUST be >= the serialized payload (v5 = 1406 bytes).  Sized EXACTLY
-      // to the payload on purpose: TUSEND with LEN = 0 transmits the whole
-      // DATA area, so an oversized buffer would put trailing garbage on the
-      // wire if LEN were ever wrong.  GROW THIS whenever the UDT grows.
-      statTxBuffer : Array[0..1405] of Byte;
+      statTxBuffer : Array[0..1471] of Byte;
       statTxLen : UDInt;
       statSendReq : Bool;
       statSendCooldown : Bool;
       statHeartbeatReset : Bool;
-      // v5 branch attribution (see REGION Branch Attribution)
-      statDwellStep : String[60];         // step the caches below belong to
-      statDwellBranch : String[60];       // published for ONE scan on transition
-      statDwellReason : String[200];      // that branch's unmet conditions
-      statDwellPublished : Bool;          // clear the two above next scan
-      // per-branch caches for the CURRENT step, kept so the branch can be
-      // identified after the transition, when activeStepBranch already
-      // describes the next step
-      statBranchNext : Array[0.."SEQUENCE_MAX_STEP_BRANCHES"] of String[60];
+      // Per-sequence read cursor into the PLC step journal: the number of
+      // records this FB has already taken.  The journal is write-only from the
+      // PLC side and this cursor lives HERE, so a whole-struct copy of
+      // stepControl (EquipmentModule does two per scan) cannot resurrect
+      // records that were already forwarded.
+      statJournalCursor : UDInt;
+      // Per-branch unmet-condition accumulation for lane 0's current step.
+      // waitingOn is the UNION over every enabled branch, which on a
+      // multi-branch step always includes the discriminator of the branch NOT
+      // taken (it is false for the whole dwell - if it were true the sequencer
+      // would already have jumped).  These caches let dwellReason name only
+      // the branch that actually fired, identified by the branchIndex the step
+      // block now records rather than guessed from its destination.
+      statDwellStep : String[60];
       statBranchReason : Array[0.."SEQUENCE_MAX_STEP_BRANCHES"] of String[200];
       statUnmetMask : Array[0.."SEQUENCE_MAX_STEP_BRANCHES"] of Word;
+      statDwellPublished : Bool;         // branchTaken/dwellReason are asserted
+                                        // for ONE scan; holding them longer
+                                        // would leak the previous step's branch
+                                        // onto the next step's records
    END_VAR
 
    VAR_TEMP
@@ -94,6 +131,7 @@ VERSION : 0.1
       tempSeqValid : Bool;
       tempStepFaulted : Bool;
       tempChanged : Bool;
+      tempLaneChanged : Bool;
       tempEnqueueEvent : Bool;
       tempEnqueueHeartbeat : Bool;
       tempHeartbeatFire : Bool;
@@ -102,20 +140,31 @@ VERSION : 0.1
       tempSerRet : Int;
       tempLdt : LDT;
       tempDesc : String;
-      tempStepNow : String[60];   // active step this scan
+      tempStepNow : String[60];
+      tempLaneMax : Int;
+      tempWriteCount : UDInt;
+      tempAvailable : UDInt;
+      tempRingSize : UDInt;
+      tempLost : UDInt;
+      tempSlot : Int;
+      tempBatchCount : Int;
+      tempBatchesThisScan : Int;
+      tempLaneStep : String[60];
+      tempOccupied : Bool;
+      tempBranchIdx : Int;
       ii : Int;
       jj : Int;
+      kk : Int;
    END_VAR
 
 
 BEGIN
     REGION Version Control
         // EquipmentModuleTelemetry
-        // Description: Streams EM state/step/fault data to the equipment-monitor
-        //              collector over UDP, event-driven from the scan cycle, so
-        //              transitions faster than the OPC UA sampling interval are
-        //              still captured.  See equipment-monitor/plc/TELEMETRY.md
-        //              for the wire contract.
+        // Description: Streams EM state, per-lane step state and the step
+        //              hand-off journal to the equipment-monitor collector over
+        //              UDP, event-driven from the scan cycle.  See
+        //              equipment-monitor/plc/TELEMETRY.md for the wire contract.
 
         // Change Log:
         // version      date                    author              description
@@ -133,6 +182,11 @@ BEGIN
     // 0.3.1        2026-08-06              mwebb               fix silent mis-send: statAddrParam (remote IP/port) was latched on first scan, so editing remoteIp*/remotePort on the call did nothing until a memory reset. UDP has no ack, so a stale destination still shows connected=TRUE, sendErrors=0, queueDrops=0 while nothing arrives. Now refreshed every scan (same fix as lineName in 0.2.1).
     // 0.3.2        2026-08-06              mwebb               fix v5 regression: statTxBuffer was still 1180 bytes while the v5 payload is 1406, so Serialize failed, POS stayed 0, and TUSEND with LEN=0 transmitted the WHOLE buffer as 1180 zero bytes (version byte 0 -> collector drops it) while reporting DONE and sendErrors=0. Buffer grown to 1406 and the Serialize return is now checked instead of ignored.
     // 0.4.0        2026-08-06              mwebb               branch attribution by DESTINATION: 0.3.0 waited to observe a branch permissive satisfy while the step was still active, which never happens when SequenceControl advances the step in the same scan before this FB runs (0 of 4161 step events captured a branch, including multi-minute dwells). Now caches each branch nextStep + its unmet conditions during the dwell and, on the transition, attributes to the cached branch whose nextStep is where we landed. Independent of FB call order. Published for one scan; the event queue guarantees delivery.
+    // 0.5.0        2026-08-16              mwebb               wire v6 for the reworked EquipmentModule. (1) Steps can now be simultaneous and a hand-off can cascade through several steps in ONE scan, leaving only the last visible at end of scan - so the step blocks journal every hand-off and this FB drains it as msgType 3 batches. Step history no longer comes from diffing snapshots. (2) msgType 4 publishes every simultaneous lane's step, heartbeat-refreshed so a lost record self-heals. (3) One byte-buffer send queue replaces the per-type struct queue. (4) Destination-matched branch attribution (0.4.0) is gone: the step block records the branch INDEX it took, which is exact where a destination is ambiguous when two branches share a nextStep. msgType 1/2 stay byte-identical to v5.
+    // 0.5.1        2026-08-16              mwebb               library update: stepControl is one typeSequenceStepControl, not Array[1..SEQUENCE_MAX_NUMBER]. One journal, so the per-sequence drain loop and cursor array collapse to a scalar (records carry their own seqIndex, so a sequence switch orphans nothing). seqIndex/scanCount ride the journal records themselves, stamped by the step blocks from stepControl.status. The array bounds check is no longer a CPU-STOP guard - there is no index left to get wrong.
+    // 0.5.2        2026-08-16              mwebb               match the updated library: (1) status.mode.automatic became status.mode.manual - same slot, opposite sense - so bit0 now inverts it instead of reading it straight; a plain rename would have reported every machine's mode backwards. (2) typeStepBranch/permissive gained a per-condition bypass array, and PermissiveOkStatus applies it ONLY to status.ok, leaving condition[].ok false when bypassed - so every condition scan (interlock, faultConditions, waitingOn, branch attribution) now skips bypassed conditions rather than naming something the machine is deliberately ignoring as the reason it stopped.
+    // 0.5.3        2026-08-16              mwebb               statusBits bit10 bypassActive: a machine running with a permissive bypassed is not running clean, and since the condition scans skip bypassed conditions (0.5.2) nothing else on the wire would say so. Journal flags bit5 carries the per-step answer - the branch that satisfied needed a bypass to do it - and is set by the step block, so it arrives without further work here. No offsets change.
+    // 0.5.4        2026-08-24              mwebb               library renamed typeStepJournalRecord.seqIndex to sequenceIndex; follow it on the READ side only. The wire field stays seqIndex - it is a byte contract with the collector, and keeping the wire record a separate declaration from the library's is what turned this rename into a compile error here rather than a silent offset shift.
     END_REGION
 
     REGION Initial Scan
@@ -149,6 +203,13 @@ BEGIN
             #statConnParam.RemoteAddress.ADDR[4] := 0;
             #statConnParam.RemotePort := 0;
             #statConnParam.LocalPort := #localPort;
+
+            // Start the journal cursors AT the current write count rather than
+            // at zero.  The CPU may have been running for weeks before this FB
+            // was downloaded; replaying whatever happens to still be in the
+            // ring would emit step history with timestamps from before we were
+            // watching, out of order with everything after it.
+            #statJournalCursor := #controlInterface.stepControl.journal.writeCount;
 
             #statFirstScan := FALSE;
         END_IF;
@@ -199,14 +260,31 @@ BEGIN
         // input — e.g. wiring lineName after the FB already ran — takes effect
         // on the next scan without a memory reset. These fields are excluded
         // from change detection, so re-writing them never triggers an event.
-        #statSnapshot."version" := 5;   // quoted: VERSION is a TIA keyword
+        #statSnapshot."version" := 6;   // quoted: VERSION is a TIA keyword
         #statSnapshot.lineName := #lineName;
         #statSnapshot.stationName := #stationName;
         #statSnapshot.emLabel := #emLabel;
 
+        // branchTaken / dwellReason were asserted by last scan's journal drain.
+        // Clear them now so they describe exactly one transition: they are part
+        // of change detection, so the scan they appear is an event datagram and
+        // the queue guarantees delivery, while holding them would attach the
+        // previous step's branch to the next step.
+        IF #statDwellPublished THEN
+            #statSnapshot.branchTaken := '';
+            #statSnapshot.dwellReason := '';
+            #statDwellPublished := FALSE;
+        END_IF;
+
         // status bits
         #tempBits := W#16#0000;
-        IF #controlInterface.status.mode.automatic THEN #tempBits := #tempBits OR W#16#0001; END_IF;
+        // The library renamed status.mode.automatic to status.mode.manual in
+        // a780d5e8 -- same slot, OPPOSITE sense (it is fed from
+        // EquipmentModuleMode's status.manual).  The wire's bit0 is still
+        // "automatic", so this must invert rather than just rename: reading
+        // .manual into an "automatic" bit would have reported every machine as
+        // the opposite of its real mode, and no compile error would have said so.
+        IF NOT #controlInterface.status.mode.manual THEN #tempBits := #tempBits OR W#16#0001; END_IF;
         IF #controlInterface.status.alarm.fault    THEN #tempBits := #tempBits OR W#16#0002; END_IF;
         IF #controlInterface.status.running        THEN #tempBits := #tempBits OR W#16#0004; END_IF;
         IF #controlInterface.status.paused         THEN #tempBits := #tempBits OR W#16#0008; END_IF;
@@ -214,6 +292,26 @@ BEGIN
         IF #controlInterface.status.unknown        THEN #tempBits := #tempBits OR W#16#0020; END_IF;
         IF #controlInterface.interlock.status.ok   THEN #tempBits := #tempBits OR W#16#0080; END_IF;
         IF #controlInterface.status.reset          THEN #tempBits := #tempBits OR W#16#0200; END_IF;
+
+        // bit10: running with something bypassed.  Worth a bit of its own
+        // because the condition scans below deliberately SKIP bypassed
+        // conditions - without this, a machine running on bypasses looks
+        // identical on the wire to one running clean, and the history would
+        // credit it as normal production.
+        IF #controlInterface.interlock.status.bypassActive
+            OR #controlInterface.supervision.status.bypassActive
+        THEN
+            #tempBits := #tempBits OR W#16#0400;
+        ELSIF #tempSeqValid THEN
+            // plus any enabled branch of the active step
+            FOR #ii := 0 TO "SEQUENCE_MAX_STEP_BRANCHES" DO
+                IF #controlInterface.stepControl.step[0].branch[#ii].enabled
+                    AND #controlInterface.stepControl.step[0].branch[#ii].permissive.status.bypassActive
+                THEN
+                    #tempBits := #tempBits OR W#16#0400;
+                END_IF;
+            END_FOR;
+        END_IF;
 
         // mode bits — context that changes how history is interpreted
         // (dry cycle / MES bypass windows, step-mode = maintenance activity)
@@ -231,26 +329,46 @@ BEGIN
         #statSnapshot.activeSequence := #tempSeqIdx;
         #tempStepFaulted := FALSE;
 
-        // Single source of truth for "is there a valid active sequence to index
-        // stepControl[] with?".  activeSequence = 0 (no sequence active) is a
-        // normal idle state.  Every stepControl[#tempSeqIdx] access in this FB
-        // is gated on #tempSeqValid via a nested IF — never as a term in the
-        // same AND as the access, because SCL does not short-circuit and would
-        // evaluate stepControl[0] anyway (area-length error -> CPU STOP).
+        // "Is a sequence actually running?"  activeSequence = 0 (none active)
+        // is a normal idle state and step data is meaningless then, so this
+        // gates the step fields to blank rather than publishing stale ones.
+        //
+        // It is no longer a SAFETY gate.  stepControl used to be
+        // Array[1..SEQUENCE_MAX_NUMBER], so an out-of-range activeSequence
+        // reached a real array read — and because SCL does not short-circuit,
+        // combining the bounds test and the access in one AND evaluated
+        // element 0 anyway (area-length error -> CPU STOP).  stepControl is a
+        // single struct now, so there is no index to get wrong; the nested
+        // IFs below are kept for the semantics, not to avoid a stop.
         #tempSeqValid := (#tempSeqIdx >= 1) AND (#tempSeqIdx <= "SEQUENCE_MAX_NUMBER");
 
+        // Lane count on the wire is fixed at 4 (typeEmTelemetryLaneDigest).
+        // Clamp rather than trust the library constant: if someone raises
+        // SEQUENCE_MAX_SIMULTANEOUS_STEPS the lane array would overrun the
+        // datagram, and silently sending the wrong bytes is worse than
+        // reporting only the lanes that fit.
+        #tempLaneMax := "SEQUENCE_MAX_SIMULTANEOUS_STEPS";
+        IF #tempLaneMax > 3 THEN
+            #tempLaneMax := 3;
+        END_IF;
+
+        // Lane 0 is the main lane: it is what forks, what joins, and what
+        // cycle_start_step / cycle_complete_step are matched against, so it is
+        // the step the v5-shaped snapshot reports.
         IF #tempSeqValid THEN
-            #tempStepFaulted := #controlInterface.stepControl[#tempSeqIdx].faulted;
+            #tempStepFaulted := #controlInterface.stepControl.step[0].status.alarm.fault;
             IF #tempStepFaulted THEN
                 #tempBits := #tempBits OR W#16#0040;
             END_IF;
-            IF #controlInterface.stepControl[#tempSeqIdx].externalAlarm.active THEN
-                #tempBits := #tempBits OR W#16#0100;
-            END_IF;
-            #statSnapshot."step" := #controlInterface.stepControl[#tempSeqIdx]."step";
+            // statusBits bit8 (extAlarmActive) is no longer set: the reworked
+            // step type folds an external device alarm into step.status.alarm,
+            // so it is indistinguishable from any other step alarm here.  bit1
+            // (fault) and bit6 (stepFaulted) still cover it, and the collector
+            // only ever used bit8 as one term of an OR across those three.
+            #statSnapshot."step" := #controlInterface.stepControl.step[0].status."step";
             #statSnapshot.stepDescription :=
-                LEFT(IN := #controlInterface.stepControl[#tempSeqIdx].description, L := 200);
-            #statSnapshot.stepActiveTime := #controlInterface.stepControl[#tempSeqIdx].activeTime;
+                LEFT(IN := #controlInterface.stepControl.step[0].status.description, L := 200);
+            #statSnapshot.stepActiveTime := #controlInterface.stepControl.step[0].status.activeTime;
         ELSE
             #statSnapshot."step" := '';
             #statSnapshot.stepDescription := '';
@@ -266,7 +384,9 @@ BEGIN
         #statSnapshot.interlockFails := '';
         IF NOT #controlInterface.interlock.status.ok THEN
             FOR #ii := 0 TO 15 DO
-                IF NOT #controlInterface.interlock.condition[#ii].ok THEN
+                IF NOT #controlInterface.interlock.condition[#ii].ok
+                    AND NOT #controlInterface.interlock.bypass[#ii]
+                THEN
                     #tempDesc := #controlInterface.interlock.condition[#ii].description;
                     IF LEN(#tempDesc) > 0 THEN
                         IF LEN(#statSnapshot.interlockFails) = 0 THEN
@@ -285,7 +405,7 @@ BEGIN
     REGION Fault Reason Capture
         // Latch the failing step-permissive conditions on the SAME SCAN the
         // step fault rises.  One scan later is already too late: a stop /
-        // reset transition overwrites activeStepBranch with the next step's
+        // reset transition overwrites the branch array with the next step's
         // branches, which is exactly the race that makes after-the-fact OPC
         // reads unreliable.  For faults that are not permissive-driven
         // (external device alarms) no condition is failing and this stays
@@ -294,10 +414,12 @@ BEGIN
         IF #tempSeqValid AND #instStepFaultOneShot.Q THEN
             #statFaultConditions := '';
             FOR #ii := 0 TO "SEQUENCE_MAX_STEP_BRANCHES" DO
-                IF #controlInterface.stepControl[#tempSeqIdx].activeStepBranch[#ii].enabled THEN
+                IF #controlInterface.stepControl.step[0].branch[#ii].enabled THEN
                     FOR #jj := 0 TO 15 DO
-                        IF NOT #controlInterface.stepControl[#tempSeqIdx].activeStepBranch[#ii].permissive.condition[#jj].ok THEN
-                            #tempDesc := #controlInterface.stepControl[#tempSeqIdx].activeStepBranch[#ii].permissive.condition[#jj].description;
+                        IF NOT #controlInterface.stepControl.step[0].branch[#ii].permissive.condition[#jj].ok
+                            AND NOT #controlInterface.stepControl.step[0].branch[#ii].permissive.bypass[#jj]
+                        THEN
+                            #tempDesc := #controlInterface.stepControl.step[0].branch[#ii].permissive.condition[#jj].description;
                             IF LEN(#tempDesc) > 0 THEN
                                 IF LEN(#statFaultConditions) = 0 THEN
                                     #statFaultConditions := LEFT(IN := #tempDesc, L := 200);
@@ -327,23 +449,26 @@ BEGIN
         // semantics here — the collector deduces those from cycle position
         // and this text, so nothing in the PLC needs maintaining beyond the
         // permissive descriptions the HMI already shows.
+        //
+        // Lane 0 only; the other lanes carry their own waitingOn in the lane
+        // digest below.
         #statSnapshot.waitingOn := '';
-        // SCL does NOT guarantee short-circuit AND, so the bounds check and the
-        // stepControl[] access must be in SEPARATE nested IFs.  In one combined
-        // expression stepControl[#tempSeqIdx] is evaluated even when the bounds
-        // term is false, so stepControl[0] is read when no sequence is active
-        // (activeSequence = 0) -> area-length error -> CPU STOP.
-        IF #controlInterface.status.mode.automatic
+        // Nested rather than combined for the semantics described above; the
+        // short-circuit hazard that originally forced this shape went away with
+        // the stepControl array.
+        IF NOT #controlInterface.status.mode.manual
             AND #controlInterface.status.running
             AND NOT #tempStepFaulted
             AND #tempSeqValid
         THEN
-            IF #controlInterface.stepControl[#tempSeqIdx].activeTime > #dwellCaptureDelay THEN
+            IF #controlInterface.stepControl.step[0].status.activeTime > #dwellCaptureDelay THEN
                 FOR #ii := 0 TO "SEQUENCE_MAX_STEP_BRANCHES" DO
-                    IF #controlInterface.stepControl[#tempSeqIdx].activeStepBranch[#ii].enabled THEN
+                    IF #controlInterface.stepControl.step[0].branch[#ii].enabled THEN
                         FOR #jj := 0 TO 15 DO
-                            IF NOT #controlInterface.stepControl[#tempSeqIdx].activeStepBranch[#ii].permissive.condition[#jj].ok THEN
-                                #tempDesc := #controlInterface.stepControl[#tempSeqIdx].activeStepBranch[#ii].permissive.condition[#jj].description;
+                            IF NOT #controlInterface.stepControl.step[0].branch[#ii].permissive.condition[#jj].ok
+                                AND NOT #controlInterface.stepControl.step[0].branch[#ii].permissive.bypass[#jj]
+                            THEN
+                                #tempDesc := #controlInterface.stepControl.step[0].branch[#ii].permissive.condition[#jj].description;
                                 IF LEN(#tempDesc) > 0 THEN
                                     IF LEN(#statSnapshot.waitingOn) = 0 THEN
                                         #statSnapshot.waitingOn := LEFT(IN := #tempDesc, L := 200);
@@ -363,77 +488,38 @@ BEGIN
         END_IF;
     END_REGION
 
-    REGION Branch Attribution
-        // waitingOn is the UNION of unmet conditions over every enabled
-        // branch, which on a multi-branch step always names the branch NOT
-        // taken: its discriminator is false for the whole dwell, because if
-        // it were true the sequencer would already have jumped. Example --
-        // CELL1 ST12000 step 240:
-        //     branch A -> skip : 'dispense work state complete'
-        //     branch B -> 250  : 'not complete', '7 stacks', '8 stacks'
+    REGION Branch Reason Accumulation
+        // Accumulate, per branch of lane 0's CURRENT step, the conditions that
+        // have been unmet at any point during this dwell.  When the step hands
+        // off, the journal record names the branch INDEX that fired and these
+        // caches turn it into dwellReason - the flow reason attributable to the
+        // path actually taken, rather than waitingOn's union over all branches.
         //
-        // The branch cannot be identified by watching for a permissive to
-        // satisfy: when SequenceControl runs BEFORE this FB in the scan, it
-        // sees the permissive, advances the step and rewrites
-        // activeStepBranch all within one scan, so the satisfying state is
-        // never observable here. (0.3.0 tried exactly that and captured
-        // nothing across thousands of steps, including multi-minute dwells.)
-        //
-        // So identify it by DESTINATION instead. Cache each branch's
-        // nextStep and its unmet conditions while the step is active; on the
-        // scan the step changes, the branch taken is the cached one whose
-        // nextStep is where we landed. That holds regardless of FB call
-        // order, because it never needs the satisfying instant -- only the
-        // step we ended up in.
-        //
-        // Published for ONE scan. That is sufficient: the change detection
-        // below turns it into an event datagram and the queue guarantees
-        // delivery. Holding it longer would leak the previous step's branch
-        // onto the next step's records.
-        IF #statDwellPublished THEN
-            #statDwellBranch := '';
-            #statDwellReason := '';
-            #statDwellPublished := FALSE;
-        END_IF;
-
+        // 0.4.0 had to identify the branch by its destination because nothing
+        // in the interface recorded the choice.  The step block records the
+        // index now, which is strictly better: two branches may share a
+        // nextStep, and a destination cannot tell those apart.
         IF #tempSeqValid THEN
-            #tempStepNow := #controlInterface.stepControl[#tempSeqIdx]."step";
+            #tempStepNow := #controlInterface.stepControl.step[0].status."step";
 
             IF #tempStepNow <> #statDwellStep THEN
-                // transition: the caches still describe the step we left
-                FOR #ii := 0 TO "SEQUENCE_MAX_STEP_BRANCHES" DO
-                    IF LEN(#statDwellBranch) = 0 THEN
-                        IF LEN(#statBranchNext[#ii]) > 0 THEN
-                            IF #statBranchNext[#ii] = #tempStepNow THEN
-                                #statDwellBranch := #statBranchNext[#ii];
-                                #statDwellReason := #statBranchReason[#ii];
-                                #statDwellPublished := TRUE;
-                            END_IF;
-                        END_IF;
-                    END_IF;
-                END_FOR;
-                // no match -> forced jump, fault or reset; publish nothing
-                // and let the collector keep the union text.
-
                 #statDwellStep := #tempStepNow;
                 FOR #ii := 0 TO "SEQUENCE_MAX_STEP_BRANCHES" DO
                     #statUnmetMask[#ii] := W#16#0000;
-                    #statBranchNext[#ii] := '';
                     #statBranchReason[#ii] := '';
                 END_FOR;
             END_IF;
 
-            // cache each branch's destination and accumulate the conditions
-            // that have been unmet at any point during this dwell
             FOR #ii := 0 TO "SEQUENCE_MAX_STEP_BRANCHES" DO
-                IF #controlInterface.stepControl[#tempSeqIdx].activeStepBranch[#ii].enabled THEN
-                    #statBranchNext[#ii] := #controlInterface.stepControl[#tempSeqIdx].activeStepBranch[#ii].nextStep;
+                IF #controlInterface.stepControl.step[0].branch[#ii].enabled THEN
                     FOR #jj := 0 TO 15 DO
-                        IF NOT #controlInterface.stepControl[#tempSeqIdx].activeStepBranch[#ii].permissive.condition[#jj].ok THEN
+                        IF NOT #controlInterface.stepControl.step[0].branch[#ii].permissive.condition[#jj].ok
+                            AND NOT #controlInterface.stepControl.step[0].branch[#ii].permissive.bypass[#jj]
+                        THEN
                             // first time this condition is seen unmet in this dwell
                             IF (#statUnmetMask[#ii] AND SHL(IN := W#16#0001, N := #jj)) = W#16#0000 THEN
                                 #statUnmetMask[#ii] := #statUnmetMask[#ii] OR SHL(IN := W#16#0001, N := #jj);
-                                #tempDesc := #controlInterface.stepControl[#tempSeqIdx].activeStepBranch[#ii].permissive.condition[#jj].description;
+                                #tempDesc := #controlInterface.stepControl.step[0].branch[#ii].permissive.condition[#jj].description;
                                 IF LEN(#tempDesc) > 0 THEN
                                     IF LEN(#statBranchReason[#ii]) = 0 THEN
                                         #statBranchReason[#ii] := LEFT(IN := #tempDesc, L := 200);
@@ -449,8 +535,235 @@ BEGIN
                 END_IF;
             END_FOR;
         END_IF;
-        #statSnapshot.branchTaken := #statDwellBranch;
-        #statSnapshot.dwellReason := #statDwellReason;
+    END_REGION
+
+    REGION Build Lane Digest
+        // Every simultaneous lane's current step.  Sent on change AND on the
+        // heartbeat: journal records alone would leave the collector's lane
+        // picture permanently wrong after one lost datagram, and there is no
+        // acknowledgement on UDP to notice that from.
+        #statLaneDigest."version" := 6;
+        #statLaneDigest.msgType := 4;
+        #statLaneDigest.lineName := #lineName;
+        #statLaneDigest.stationName := #stationName;
+        #statLaneDigest.emLabel := #emLabel;
+        #statLaneDigest.activeSequence := #tempSeqIdx;
+        #statLaneDigest.laneCount := INT_TO_USINT(#tempLaneMax + 1);
+
+        FOR #ii := 0 TO 3 DO
+            #statLaneDigest.lane[#ii]."step" := '';
+            #statLaneDigest.lane[#ii].waitingOn := '';
+            #statLaneDigest.lane[#ii].activeTime := T#0ms;
+            #statLaneDigest.lane[#ii].flags := W#16#0000;
+        END_FOR;
+
+        IF #tempSeqValid THEN
+            FOR #ii := 0 TO #tempLaneMax DO
+                #tempLaneStep := #controlInterface.stepControl.step[#ii].status."step";
+                #statLaneDigest.lane[#ii]."step" := #tempLaneStep;
+                #statLaneDigest.lane[#ii].activeTime := #controlInterface.stepControl.step[#ii].status.activeTime;
+
+                // "occupied" separates a lane doing real parallel work from one
+                // parked on a sentinel.  Without it every idle lane looks like
+                // it is sitting in a step called 'Data Cleared'.
+                #tempOccupied := (#tempLaneStep <> '')
+                    AND (#tempLaneStep <> "CONST_DATA_CLEARED")
+                    AND (#tempLaneStep <> "SEQUENCE_FINAL_SIMULTANEOUS_STEP");
+
+                IF #controlInterface.stepControl.step[#ii].status.alarm.fault THEN
+                    #statLaneDigest.lane[#ii].flags := #statLaneDigest.lane[#ii].flags OR W#16#0001;
+                END_IF;
+                IF #controlInterface.stepControl.step[#ii].command.stepMode THEN
+                    #statLaneDigest.lane[#ii].flags := #statLaneDigest.lane[#ii].flags OR W#16#0002;
+                END_IF;
+                IF #tempOccupied THEN
+                    #statLaneDigest.lane[#ii].flags := #statLaneDigest.lane[#ii].flags OR W#16#0004;
+                END_IF;
+
+                // per-lane waiting reason, same dwell rule as lane 0 above
+                IF #tempOccupied AND #controlInterface.status.running THEN
+                    IF #controlInterface.stepControl.step[#ii].status.activeTime > #dwellCaptureDelay THEN
+                        FOR #jj := 0 TO "SEQUENCE_MAX_STEP_BRANCHES" DO
+                            IF #controlInterface.stepControl.step[#ii].branch[#jj].enabled THEN
+                                FOR #kk := 0 TO 15 DO
+                                    IF NOT #controlInterface.stepControl.step[#ii].branch[#jj].permissive.condition[#kk].ok THEN
+                                        #tempDesc := #controlInterface.stepControl.step[#ii].branch[#jj].permissive.condition[#kk].description;
+                                        IF LEN(#tempDesc) > 0 THEN
+                                            IF LEN(#statLaneDigest.lane[#ii].waitingOn) = 0 THEN
+                                                #statLaneDigest.lane[#ii].waitingOn := LEFT(IN := #tempDesc, L := 200);
+                                            ELSIF (FIND(IN1 := #statLaneDigest.lane[#ii].waitingOn, IN2 := #tempDesc) = 0)
+                                                AND ((LEN(#statLaneDigest.lane[#ii].waitingOn) + LEN(#tempDesc) + 2) <= 200)
+                                            THEN
+                                                #statLaneDigest.lane[#ii].waitingOn := CONCAT(IN1 := #statLaneDigest.lane[#ii].waitingOn,
+                                                                                              IN2 := '; ',
+                                                                                              IN3 := #tempDesc);
+                                            END_IF;
+                                        END_IF;
+                                    END_IF;
+                                END_FOR;
+                            END_IF;
+                        END_FOR;
+                    END_IF;
+                END_IF;
+            END_FOR;
+        END_IF;
+
+        // activeTime is excluded from change detection - it moves every scan
+        // and would turn the digest into a continuous stream.
+        #tempLaneChanged := FALSE;
+        FOR #ii := 0 TO 3 DO
+            IF (#statLaneDigest.lane[#ii]."step" <> #statLastLaneDigest.lane[#ii]."step")
+                OR (#statLaneDigest.lane[#ii].flags <> #statLastLaneDigest.lane[#ii].flags)
+                OR (#statLaneDigest.lane[#ii].waitingOn <> #statLastLaneDigest.lane[#ii].waitingOn)
+            THEN
+                #tempLaneChanged := TRUE;
+            END_IF;
+        END_FOR;
+        IF #statLaneDigest.activeSequence <> #statLastLaneDigest.activeSequence THEN
+            #tempLaneChanged := TRUE;
+        END_IF;
+    END_REGION
+
+    REGION Heartbeat
+        // Reading an IEC timer's Q UPDATES its state, so the classic
+        // IN := NOT Q self-reset consumes its own pulse - the IN expression is
+        // the first reader to see Q rise, the call then runs with IN = FALSE,
+        // and the reset clears Q before the enqueue check reads it.  Capture Q
+        // as a call output (atomic) and reset explicitly for one scan instead.
+        #instHeartbeatTimer(IN := #enable AND NOT #statHeartbeatReset,
+                            PT := #heartbeatInterval,
+                            Q => #tempHeartbeatFire);
+        #statHeartbeatReset := #tempHeartbeatFire;
+    END_REGION
+
+    REGION Drain Step Journal
+        // Turn the PLC's step hand-off records into msgType 3 datagrams.  Runs
+        // BEFORE the state snapshot is enqueued so that, on a scan where a step
+        // handed off, the journal record reaches the collector ahead of the
+        // snapshot that already shows the next step.
+        //
+        // There is ONE journal now that stepControl is singular.  A sequence
+        // switch does not orphan records: each carries its own seqIndex, taken
+        // from status.activeSequenceNumber when it was written, so the records
+        // of the sequence being left are already in this ring and drain in
+        // order with everything after them.
+        #tempRingSize := INT_TO_UDINT("SEQUENCE_MAX_STEP_JOURNAL_RECORDS" + 1);
+        #tempBatchesThisScan := 0;
+
+        IF #enable THEN
+            #tempWriteCount := #controlInterface.stepControl.journal.writeCount;
+
+            // A cursor AHEAD of writeCount means the CPU restarted or the
+            // journal was reinitialized; resynchronize instead of trying to
+            // read the difference as a huge backlog.
+            IF #statJournalCursor > #tempWriteCount THEN
+                #statJournalCursor := #tempWriteCount;
+            END_IF;
+
+            #tempAvailable := #tempWriteCount - #statJournalCursor;
+
+            // More records written than the ring holds: the oldest are gone.
+            // Count them and skip to the oldest one still present, so the
+            // loss is reported as a number instead of quietly shifting
+            // history.
+            IF #tempAvailable > #tempRingSize THEN
+                #tempLost := #tempAvailable - #tempRingSize;
+                #journalDrops := #journalDrops + #tempLost;
+                #statJournalCursor := #tempWriteCount - #tempRingSize;
+            END_IF;
+
+            // Bounded per scan: a runaway journal must not stall the scan
+            // cycle.  Anything left over is picked up next scan - the ring
+            // is what protects it in the meantime.
+            WHILE (#statJournalCursor < #tempWriteCount)
+                AND (#tempBatchesThisScan < 4)
+                AND (#statQueueCount < 16)
+            DO
+                #tempBatchCount := 0;
+                #statJournalBatch."version" := 6;
+                #statJournalBatch.msgType := 3;
+                #statJournalBatch.lineName := #lineName;
+                #statJournalBatch.stationName := #stationName;
+                #statJournalBatch.emLabel := #emLabel;
+                #statJournalBatch.activeSequence := #tempSeqIdx;
+
+                WHILE (#tempBatchCount <= 2) AND (#statJournalCursor < #tempWriteCount) DO
+                    // record n lives in slot (n - 1) MOD size; the cursor
+                    // counts records already taken, so the next one is at
+                    // cursor MOD size
+                    #tempSlot := UDINT_TO_INT(#statJournalCursor MOD #tempRingSize);
+
+                    #statJournalBatch.record[#tempBatchCount].writeIndex :=
+                        #controlInterface.stepControl.journal.record[#tempSlot].writeIndex;
+                    #statJournalBatch.record[#tempBatchCount].scanCount :=
+                        #controlInterface.stepControl.journal.record[#tempSlot].scanCount;
+                    #statJournalBatch.record[#tempBatchCount].plcTime :=
+                        #controlInterface.stepControl.journal.record[#tempSlot].plcTime;
+                    #statJournalBatch.record[#tempBatchCount].activeTime :=
+                        #controlInterface.stepControl.journal.record[#tempSlot].activeTime;
+                    #statJournalBatch.record[#tempBatchCount].flags :=
+                        #controlInterface.stepControl.journal.record[#tempSlot].flags;
+                    #statJournalBatch.record[#tempBatchCount].kind :=
+                        #controlInterface.stepControl.journal.record[#tempSlot].kind;
+                    #statJournalBatch.record[#tempBatchCount].lane :=
+                        INT_TO_USINT(#controlInterface.stepControl.journal.record[#tempSlot].lane);
+                    #statJournalBatch.record[#tempBatchCount].seqIndex :=
+                        INT_TO_USINT(#controlInterface.stepControl.journal.record[#tempSlot].sequenceIndex);
+                    #statJournalBatch.record[#tempBatchCount].branchIndex :=
+                        INT_TO_SINT(#controlInterface.stepControl.journal.record[#tempSlot].branchIndex);
+                    #statJournalBatch.record[#tempBatchCount].fromStep :=
+                        #controlInterface.stepControl.journal.record[#tempSlot].fromStep;
+                    #statJournalBatch.record[#tempBatchCount].toStep :=
+                        #controlInterface.stepControl.journal.record[#tempSlot].toStep;
+                    #statJournalBatch.record[#tempBatchCount].fromStepDescription :=
+                        #controlInterface.stepControl.journal.record[#tempSlot].fromStepDescription;
+
+                    // Resolve dwellReason for lane 0 while the accumulated
+                    // per-branch conditions still describe the step being
+                    // left.  This works only because this FB is called after
+                    // the step blocks in the same scan.
+                    IF #controlInterface.stepControl.journal.record[#tempSlot].lane = 0 THEN
+                        #statSnapshot.branchTaken :=
+                            #controlInterface.stepControl.journal.record[#tempSlot].toStep;
+                        #tempBranchIdx := #controlInterface.stepControl.journal.record[#tempSlot].branchIndex;
+                        IF (#tempBranchIdx >= 0) AND (#tempBranchIdx <= "SEQUENCE_MAX_STEP_BRANCHES") THEN
+                            #statSnapshot.dwellReason := #statBranchReason[#tempBranchIdx];
+                        ELSE
+                            #statSnapshot.dwellReason := '';
+                        END_IF;
+                        #statDwellPublished := TRUE;
+                    END_IF;
+
+                    #statJournalCursor := #statJournalCursor + 1;
+                    #tempBatchCount := #tempBatchCount + 1;
+                END_WHILE;
+
+                // Trailing records in the array still hold the previous
+                // batch's content; recordCount is what tells the collector
+                // where the real data stops.
+                #statJournalBatch.recordCount := INT_TO_USINT(#tempBatchCount);
+
+                #tempRetVal := RD_SYS_T(#tempLdt);
+                #statJournalBatch.plcTime := #tempLdt;
+                #statSeq := #statSeq + 1;
+                #statJournalBatch.seq := #statSeq;
+
+                #tempPos := 0;
+                #tempSerRet := Serialize(SRC_VARIABLE := #statJournalBatch,
+                                         DEST_ARRAY => #statQueue[#statQueueHead].data,
+                                         POS := #tempPos);
+                IF (#tempSerRet <> 0) OR (#tempPos <= 0) THEN
+                    #sendErrors := #sendErrors + 1;
+                    #lastError := W#16#8FFF;      // local: serialize failed
+                ELSE
+                    #statQueue[#statQueueHead].len := DINT_TO_UDINT(#tempPos);
+                    #statQueueHead := (#statQueueHead + 1) MOD 16;
+                    #statQueueCount := #statQueueCount + 1;
+                END_IF;
+
+                #tempBatchesThisScan := #tempBatchesThisScan + 1;
+            END_WHILE;
+        END_IF;
     END_REGION
 
     REGION Change Detection And Enqueue
@@ -466,22 +779,8 @@ BEGIN
             (#statSnapshot.interlockFails  <> #statLastSent.interlockFails) OR
             (#statSnapshot.faultConditions <> #statLastSent.faultConditions) OR
             (#statSnapshot.waitingOn       <> #statLastSent.waitingOn) OR
-            // v5: the branch resolving is the whole point of the attribution —
-            // it must reach the collector before the step advances, so it has
-            // to count as a change rather than wait for the next heartbeat.
             (#statSnapshot.branchTaken     <> #statLastSent.branchTaken) OR
             (#statSnapshot.dwellReason     <> #statLastSent.dwellReason);
-
-        // Heartbeat: reading an IEC timer's Q UPDATES its state, so the
-        // classic IN := NOT Q self-reset consumes its own pulse - the IN
-        // expression is the first reader to see Q rise, the call then runs
-        // with IN = FALSE, and the reset clears Q before the enqueue check
-        // reads it.  Capture Q as a call output (atomic) and reset
-        // explicitly for one scan instead.
-        #instHeartbeatTimer(IN := #enable AND NOT #statHeartbeatReset,
-                            PT := #heartbeatInterval,
-                            Q => #tempHeartbeatFire);
-        #statHeartbeatReset := #tempHeartbeatFire;
 
         #tempEnqueueEvent := #enable AND #tempChanged;
         #tempEnqueueHeartbeat := #enable AND #tempHeartbeatFire AND NOT #tempChanged;
@@ -499,17 +798,54 @@ BEGIN
             #statSeq := #statSeq + 1;
             #statSnapshot.seq := #statSeq;
 
-            // ring buffer: drop-oldest on overflow so the NEWEST state always
-            // gets through (stale intermediate steps are the acceptable loss).
-            // Depth 16 — must match the statQueue array bound and the MOD below.
-            IF #statQueueCount >= 16 THEN
-                #statQueueTail := (#statQueueTail + 1) MOD 16;
-                #statQueueCount := #statQueueCount - 1;
-                #queueDrops := #queueDrops + 1;
+            #tempPos := 0;
+            #tempSerRet := Serialize(SRC_VARIABLE := #statSnapshot,
+                                     DEST_ARRAY => #statQueue[#statQueueHead].data,
+                                     POS := #tempPos);
+            IF (#tempSerRet <> 0) OR (#tempPos <= 0) THEN
+                #sendErrors := #sendErrors + 1;
+                #lastError := W#16#8FFF;
+            ELSE
+                // ring buffer: drop-oldest on overflow so the NEWEST state
+                // always gets through (stale intermediate states are the
+                // acceptable loss).  Depth 16 — must match the statQueue array
+                // bound and the MOD below.
+                IF #statQueueCount >= 16 THEN
+                    #statQueueTail := (#statQueueTail + 1) MOD 16;
+                    #statQueueCount := #statQueueCount - 1;
+                    #queueDrops := #queueDrops + 1;
+                END_IF;
+                #statQueue[#statQueueHead].len := DINT_TO_UDINT(#tempPos);
+                #statQueueHead := (#statQueueHead + 1) MOD 16;
+                #statQueueCount := #statQueueCount + 1;
             END_IF;
-            #statQueue[#statQueueHead] := #statSnapshot;
-            #statQueueHead := (#statQueueHead + 1) MOD 16;
-            #statQueueCount := #statQueueCount + 1;
+        END_IF;
+
+        // Lane digest rides the same change/heartbeat rule.
+        IF #enable AND (#tempLaneChanged OR #tempHeartbeatFire) THEN
+            #tempRetVal := RD_SYS_T(#tempLdt);
+            #statLaneDigest.plcTime := #tempLdt;
+            #statSeq := #statSeq + 1;
+            #statLaneDigest.seq := #statSeq;
+            #statLastLaneDigest := #statLaneDigest;
+
+            #tempPos := 0;
+            #tempSerRet := Serialize(SRC_VARIABLE := #statLaneDigest,
+                                     DEST_ARRAY => #statQueue[#statQueueHead].data,
+                                     POS := #tempPos);
+            IF (#tempSerRet <> 0) OR (#tempPos <= 0) THEN
+                #sendErrors := #sendErrors + 1;
+                #lastError := W#16#8FFF;
+            ELSE
+                IF #statQueueCount >= 16 THEN
+                    #statQueueTail := (#statQueueTail + 1) MOD 16;
+                    #statQueueCount := #statQueueCount - 1;
+                    #queueDrops := #queueDrops + 1;
+                END_IF;
+                #statQueue[#statQueueHead].len := DINT_TO_UDINT(#tempPos);
+                #statQueueHead := (#statQueueHead + 1) MOD 16;
+                #statQueueCount := #statQueueCount + 1;
+            END_IF;
         END_IF;
     END_REGION
 
@@ -518,33 +854,21 @@ BEGIN
         // job completes, the instruction must see one call with REQ = FALSE
         // before the next rising edge, or the next job never starts (the
         // queue then fills and drops).  statSendCooldown enforces that
-        // one-scan gap; worst-case throughput is one datagram per two scans,
-        // which is far beyond what one EM produces.
+        // one-scan gap; worst-case throughput is one datagram per two scans.
         IF #connected AND NOT #statSendReq AND NOT #statSendCooldown AND (#statQueueCount > 0) THEN
-            #statTxPayload := #statQueue[#statQueueTail];
+            // Copy out of the ring before sending: the slot can be rewritten
+            // while the job is in flight, and TUSEND reads DATA asynchronously.
+            #statTxBuffer := #statQueue[#statQueueTail].data;
+            #statTxLen := #statQueue[#statQueueTail].len;
             #statQueueTail := (#statQueueTail + 1) MOD 16;
             #statQueueCount := #statQueueCount - 1;
-
-            #tempPos := 0;
-            #tempSerRet := Serialize(SRC_VARIABLE := #statTxPayload,
-                                     DEST_ARRAY => #statTxBuffer,
-                                     POS := #tempPos);
-            // Serialize fails silently if statTxBuffer is smaller than the
-            // payload (it returns non-zero and leaves POS at 0).  Sending
-            // anyway is worse than not sending: TUSEND with LEN = 0 transmits
-            // the ENTIRE DATA area, so the collector receives a full-length
-            // datagram of zeros — version byte 0 — and drops it, while TUSEND
-            // reports DONE and sendErrors stays 0.  Check the return.
-            IF (#tempSerRet <> 0) OR (#tempPos <= 0) THEN
-                #sendErrors := #sendErrors + 1;
-                #lastError := W#16#8FFF;      // local: serialize failed
-                #statSendReq := FALSE;
-            ELSE
-                #statTxLen := DINT_TO_UDINT(#tempPos);
-                #statSendReq := TRUE;
-            END_IF;
+            #statSendReq := TRUE;
         END_IF;
 
+        // LEN is always explicit.  With LEN = 0 TUSEND transmits the ENTIRE
+        // DATA area, which is how 0.3.2 shipped 1180 zero bytes while
+        // reporting DONE - the buffer is now bigger than every datagram, so
+        // relying on that default would put trailing garbage on the wire.
         #instTUSend(REQ := #statSendReq,
                     ID := #connectionId,
                     LEN := #statTxLen,
