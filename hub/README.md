@@ -20,6 +20,10 @@ Phase 2 (query surface — the math lives here, UI/agents/CLI all read it):
                                                         cycles, reasons, MTTR
     GET /api/v2/compare?a=LINE&b=LINE&window=...        decomposed line delta
     GET /api/v2/ems/{line}/{station}/{label}/intervals|steps|cycles|downs
+    POST /api/v2/lines/{line}/hmi-events                packoutd's event log
+                                                        (bearer token)
+    GET /api/v2/lines/{line}/hmi-events|hmi-recoveries  operator inputs, and
+                                                        what each fault took
 
 **No download button in the UI** — pull the same data the screens use over
 HTTP. Full export guide (endpoints, shapes, Python/CSV recipes):

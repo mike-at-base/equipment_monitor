@@ -266,7 +266,7 @@ polling `live_status` in a loop.
 
 ### Tools
 
-Seventeen tools covering every read endpoint of the query API.
+Nineteen tools covering every read endpoint of the query API.
 
 **Discovery**
 
@@ -300,7 +300,14 @@ Seventeen tools covering every read endpoint of the query API.
 | `em_debug` | ″ | Latest raw datagram (decoded bits, clock skew), resets, mode windows. |
 | `em_config` | `line`, `station`, `em_label` | Sequence config + the step names actually observed. |
 
-`em_label` defaults to `main`. `window` defaults to `today`.
+**Operator HMI** (packoutd's event log, see [HMI event log](#hmi-event-log-packoutd))
+
+| Tool | Arguments | Returns |
+|---|---|---|
+| `hmi_events` | `line`, `station?`, `em_label?`, `module?`, `kind?`, `who?`, `window` or `from`/`to`, `order?`, `limit?`, `offset?` | Every operator input and HMI event, each the line as packoutd logged it plus `_emhub` names. Paginated like `em_steps` (default 500, max 5000), newest first. |
+| `hmi_recoveries` | `line`, `station?`, `em_label?`, `window` or `from`/`to`, `limit?`, `offset?` | For each emhub down episode: presses, wasted presses, pages, popups, commands, time to the first input, the command that fixed it, who; and a summary. |
+
+`em_label` defaults to `main` (on the `hmi_*` tools it is an optional filter). `window` defaults to `today`.
 
 ### Calling it directly
 
@@ -363,6 +370,8 @@ Base: `http://<host>:8062`. All responses `application/json`; errors are
 | `GET .../downs` | Availability, `state_min`, `flow_reasons`, `flow_reasons_timeline`, down episodes, raw downs. Optional `?flow_bucket=`. |
 | `GET .../debug` | Raw telemetry, resets, mode windows — engineering view. |
 | `GET .../config` | Sequence config + **observed** step names per sequence. |
+| `GET /api/v2/lines/{line}/hmi-events` | The operator HMI's event log ([HMI event log](#hmi-event-log-packoutd)). |
+| `GET /api/v2/lines/{line}/hmi-recoveries` | For each down episode, what the operators did at the HMI. |
 
 ### Write
 
@@ -378,12 +387,159 @@ Writes are validated server-side (unknown members, `k` out of range, and
 duplicate members are rejected with a 400). Sending `{"model": null}`
 clears a model back to the default.
 
+### Ingest
+
+| Endpoint | Purpose |
+|---|---|
+| `POST /api/v2/lines/{line}/hmi-events` | packoutd's event log, NDJSON with `Authorization: Bearer` ([HMI event log](#hmi-event-log-packoutd)). The only authenticated endpoint. |
+
 ### Time windows
 
 Same selector on every historical endpoint — see
 [Time windows](#time-windows-every-historical-endpoint) under
 **Pulling data for analysis** above. Local midnight uses `APP_TIMEZONE`
 (default `America/Chicago`).
+
+---
+
+## HMI event log (packoutd)
+
+packoutd, the web operator HMI, logs every operator input (taps, page
+changes, popups, commands and their result) and the HMI events around them
+(equipment modules faulting and recovering, alarms, PLC questions, the PLC
+link) to day files, one JSON object per line. The schema and the kinds are
+in base-hmi `docs/event-log.md`. With `-events-url` it forwards the lines to
+emhub, where they sit next to each EM's step, state and down-episode
+timeline. emhub is then the record: a panel's day files live on its pod and
+can be lost when the pod moves.
+
+### Sending: `POST /api/v2/lines/{line}/hmi-events`
+
+The contract is packoutd's forwarder: the body is newline-delimited JSON
+(`application/x-ndjson`), each line exactly as in the day file;
+`Authorization: Bearer <token>`; any 2xx means accepted; a batch whose answer
+was lost is sent again. There is one packoutd per line, so the line is in the
+URL (case-insensitive, stored lower-cased like the UDP ingest's names):
+
+```bash
+PACKOUTD_EVENTS_TOKEN=<token> packoutd -line lines/inv2 \
+  -events-url http://<emhub>:8062/api/v2/lines/INV2/hmi-events
+```
+
+- **Token:** `EMHUB_HMI_EVENTS_TOKEN` on emhub: one token, or several
+  separated by commas (to rotate one). Unset, the endpoint is **off** and
+  answers `503`, never a 2xx the forwarder would take as accepted. A missing
+  or wrong token is `401`.
+- **Idempotent:** one row per `(boot, seq)`. A resent batch, an overlapping
+  one, or a whole day file posted again stores nothing new; the answer counts
+  those lines under `duplicates`.
+- **Bad lines do not stall the forwarder.** The batch is stored except the
+  lines that cannot be: not valid UTF-8, not a JSON object, or without `ts`
+  (RFC 3339), `boot` (a string of 1 to 64 bytes) or `seq` (an integer, 0 or
+  more). Those are counted under `rejected`, the first 20 listed with their
+  line number and reason, and kept verbatim (once each) in
+  `hmi_event_reject`. The answer is still `200`, because a `4xx` would make
+  the forwarder resend the same bad line forever. A line the database refuses
+  (a number jsonb cannot hold, say) becomes a reject the same way. Unknown
+  kinds and fields, a newer `v`, or an optional field of an unexpected type
+  are stored as they are. A `\u0000` in a string, which jsonb cannot hold, is
+  stored as U+FFFD.
+- **Partial lines:** the forwarder only sends whole lines. A last line
+  without its newline is parsed like any other (handy for `curl`), and a
+  damaged line is a reject. A body cut short in transit fails to read (`400`)
+  and nothing is stored, so the resend is complete.
+- **Other answers:** `400` for a bad line name or an unreadable body, `413`
+  over 32 MB, `500` when the database failed (nothing of that batch is
+  stored, and the resend is safe).
+
+The answer:
+
+```json
+{"line": "INV2", "line_known": true, "received": 812, "stored": 640,
+ "duplicates": 171, "rejected": 1,
+ "errors": [{"line": 37, "error": "no boot (a non-empty string of at most 64 bytes)"}]}
+```
+
+`line_known` says whether emhub already has the line from telemetry. Events
+for a line it does not know yet are stored all the same.
+
+### Storage
+
+`hmi_event` is a hypertable on `ts` with no retention policy, like every
+other emhub table. One row per line:
+
+| Column | |
+|---|---|
+| `raw` (jsonb) | the line whole |
+| `ts`, `boot`, `seq`, `kind`, `hmi`, `host` | as in the line; unique on `(boot, seq, ts)` |
+| `line` | from the URL, lower-cased |
+| `station` | the event's `station`, lower-cased |
+| `page_station` | the station whose page the operator was on (`#/st/ST11000/main` is `st11000`) |
+| `module` | as packoutd names it (`ST11000`, `ST30000_RB01`, `ST11000_LL01.lift`) |
+| `em` | emhub's `em_label` for it (below) |
+| `client`, `who`, `panel`, `user_name` | `client.id`; `client.user`, else `client.name`, else `client.ip`; the browser's panel id; `client.user` |
+| `received_at` | when emhub got it |
+
+**`em` is derived**, a best effort that holds for the Base PLC library's
+naming. packoutd names a module by its HMI data block, so the station's own
+block is its `main` EM (`ST11000`, or `ST11000.dispense` for a device on it)
+and `ST30000_RB01` is `rb01`. The label is the block (before any `.`) less
+the station and `_`, lower-cased, and `main` when nothing is left. A device's
+owning EM (`ctx.owner.id`) wins. `raw` keeps everything, so a better mapping
+can be backfilled.
+
+### Reading: `GET /api/v2/lines/{line}/hmi-events`
+
+`?window=` or `?from=&to=` as everywhere, plus:
+
+| Param | |
+|---|---|
+| `station` | events about the station or made on its pages |
+| `em` (or `em_label`) | the derived `em` (use it with `station`) |
+| `module` | packoutd's module id, any case |
+| `kind` | kind prefixes, comma-separated: `ui.`, `ui.tap,command`, `em.state` |
+| `who` | a client id, `who`, panel id or signed-in user, exactly |
+| `order` | `desc` (default, newest first) or `asc` |
+| `limit`, `offset` | default 500, max 20000 (5000 over MCP) |
+
+It returns `{line, line_known, from, to, order, events, total, limit, offset,
+next_offset?}`. Each event is the stored line plus
+`"_emhub": {"station", "page_station", "em"}` (whichever are set).
+**`ts` is packoutd's server clock** (the browser reports how long ago an
+input happened, so a panel's own clock does not matter), not the PLC clock
+the `em_*` endpoints use.
+
+### Recoveries: `GET /api/v2/lines/{line}/hmi-recoveries`
+
+The per-fault summary base-hmi `tools/hmilog/hmilog.py` computes from the day
+files, on emhub's own down episodes (the ones `em_downs` lists, ongoing ones
+included). It takes `?window=` or `?from=&to=`, `station`, `em` (or
+`em_label`), `limit` (default 100, max 1000) and `offset`.
+
+For each episode, newest first:
+
+- The episode is moved onto the hub's clock by its EM's live PLC skew
+  (`clock_offset_ms`, the `skew_ms` of `debug`; omitted when the EM is not
+  reporting, and then nothing is corrected). That gives `hmi_from` and
+  `hmi_to`: from the fault to 5 s after it ended, or to now while it lasts.
+- The inputs in that span that are about the EM (or one of its devices) or
+  were made on its station's pages: `presses` (taps on enabled controls),
+  `wasted` (taps on disabled controls or on things that are not controls,
+  commands refused or failed, commands turned away), `inputs`, `pages`,
+  `popups`, `commands` in order, `first_input_after_s`, `fixed_by` (the last
+  command that went through), `people`, `taps`, and `hmi_alarms` (the HMI's
+  alarm texts for the EM).
+- `hmi_covered`: a packoutd run was logging the line during the episode.
+  `self_recovered` (no input at all) is only claimed when it was. Without
+  HMI data there is nothing to say.
+
+The answer also has `summary` (episodes, covered, not covered, ongoing,
+self-recovered, with input, and the median and worst presses over the ended
+ones with input), `hmi_sources` (the packoutd runs seen: boot, host, first
+and last event, count) and the pagination fields. At most 2000 episodes are
+read (`episodes_capped` says so), and 5000 events per episode (`truncated`).
+One fault that stops a whole line is one episode per EM, each with the same
+inputs.
 
 ---
 
@@ -451,7 +607,8 @@ curl -N localhost:8062/api/v2/stream
 
 ## Conventions and gotchas
 
-- **No authentication.** The hub is unauthenticated and assumes a trusted
+- **No authentication** (except the HMI event ingest, which takes a bearer
+  token). The hub is unauthenticated and assumes a trusted
   plant network. Anything that can reach port 8062 can read everything and
   call the write endpoints — including `DELETE`, which removes an EM's
   history. Do not expose it beyond the plant network, and prefer MCP for
@@ -480,7 +637,8 @@ regardless of what it is asked to do. Keep that property when adding tools.
 ## Reference
 
 - Endpoint registration: `internal/api/api.go`
-- MCP tools: `internal/mcpserv/mcp.go`
+- MCP tools: `internal/mcpserv/mcp.go`, `internal/mcpserv/hmi.go`
+- HMI event log: `internal/hmievents/` (ingest, recoveries), `internal/store/hmi.go` (tables)
 - Availability math: `internal/api/handlers.go`, `internal/compose/compose.go`
 - Wire protocol (how data gets in): `../plc/TELEMETRY.md`
 - Python equipment client: `../clients/python/README.md`

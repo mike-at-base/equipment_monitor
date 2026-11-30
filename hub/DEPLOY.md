@@ -61,6 +61,29 @@ an engineer then reviews and confirms each one in the UI (name, line/station,
 cycle metadata). The database is the single source of truth. The UDP listen
 port is set via `EMHUB_UDP_PORT` (default 15020).
 
+## Operator HMI event log (optional)
+
+packoutd, the web operator HMI, can forward its event log (every operator
+input, and the HMI events around it) to emhub. That ingest is off until a
+token is set. Add to `hub/.env`:
+
+```
+EMHUB_HMI_EVENTS_TOKEN=<something-strong>
+```
+
+then `docker compose up -d` (the compose file passes it through). Give each
+packoutd the same token as `PACKOUTD_EVENTS_TOKEN` and point it at its line:
+
+```
+packoutd ... -events-url http://<server>:8062/api/v2/lines/<LINE>/hmi-events
+```
+
+Several tokens separated by commas are all accepted, which lets you rotate
+one without a gap. The tables (`hmi_event`, a hypertable, and
+`hmi_event_reject`) are created on startup like every other table; there is
+no separate migration. See [API.md](./API.md#hmi-event-log-packoutd) for the
+contract and the queries.
+
 ## Read-only database access (optional)
 
 TimescaleDB publishes **TCP 5433→5432** on the host so reporting/ETL tools can

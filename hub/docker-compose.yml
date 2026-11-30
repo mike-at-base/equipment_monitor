@@ -53,6 +53,10 @@ services:
       # password — unset means emhub never creates the role.
       EMHUB_READONLY_USER: ${EMHUB_READONLY_USER:-}
       EMHUB_READONLY_PASSWORD: ${EMHUB_READONLY_PASSWORD:-}
+      # Bearer token(s) packoutd (the web operator HMI) sends with its event
+      # log to POST /api/v2/lines/{line}/hmi-events. Unset = that ingest is
+      # off (503). Comma-separated to rotate one.
+      EMHUB_HMI_EVENTS_TOKEN: ${EMHUB_HMI_EVENTS_TOKEN:-}
     # Routing is by the payload's lineName (v4), not source IP, so Docker NAT
     # on published ports is fine — bridge mode works on Linux and Windows.
     # No config file: EMs auto-discover from telemetry and are configured in

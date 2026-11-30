@@ -7,6 +7,9 @@
 //	EMHUB_HTTP  http listen address for /healthz + /api/v2/live (default :8060)
 //	EMHUB_READONLY_USER/_PASSWORD  optional SELECT-only login for external
 //	            reporting/ETL; both unset means the role is not created
+//	EMHUB_HMI_EVENTS_TOKEN  bearer token(s, comma-separated) packoutd sends
+//	            with its event log (POST /api/v2/lines/{line}/hmi-events);
+//	            unset means that ingest is off (503)
 package main
 
 import (
@@ -20,6 +23,7 @@ import (
 	"time"
 
 	"github.com/mike-at-base/equipment_monitor/hub/internal/api"
+	"github.com/mike-at-base/equipment_monitor/hub/internal/hmievents"
 	"github.com/mike-at-base/equipment_monitor/hub/internal/ingest"
 	"github.com/mike-at-base/equipment_monitor/hub/internal/mcpserv"
 	"github.com/mike-at-base/equipment_monitor/hub/internal/store"
@@ -160,6 +164,23 @@ func main() {
 		return svc.RawSnapshot()
 	}, onConfigChange, onDelete)
 	apiSrv.Register(mux)
+
+	// the operator HMI's event log (packoutd -events-url): ingest + queries.
+	// No token configured = the POST answers 503 (off); the GETs always work.
+	hmiTokens := hmievents.Tokens(os.Getenv("EMHUB_HMI_EVENTS_TOKEN"))
+	hmiSrv := hmievents.New(pg, apiSrv, hmiTokens, log)
+	hmiSrv.Register(mux)
+	if hmiSrv.On() {
+		for _, t := range hmiTokens {
+			if len(t) < 16 {
+				log.Warn("hmi events: a token is shorter than 16 characters")
+			}
+		}
+		log.Info("hmi event ingest on", "tokens", len(hmiTokens))
+	} else {
+		log.Info("hmi event ingest off (EMHUB_HMI_EVENTS_TOKEN unset)")
+	}
+
 	mux.HandleFunc("/mcp", mcpserv.Handler(mux))
 
 	// keep the query-API hierarchy fresh so auto-discovered EMs appear without
